@@ -573,21 +573,20 @@ function drawLabels() {
 const midY = (base + Math.max(...TRK.y)) / 2;
 const ZK = Math.max(1, meta.L / 2150);   // 상자 길이에 맞춰 전경 거리
 const VIEWS = [{ t: "전경", tg: [0, midY, 0], off: [1900 * ZK, 1750 * ZK, 1650 * ZK] }];
-for (const l of LABELS) {
-  const i = clamp(Math.round(l.s - meta.sta0), 0, NT - 1), y = TRK.y[i], v = TRK.v[i], u = TRK.u[i];
-  if (l.kind === "B") VIEWS.push({ t: l.z.name, tg: [u, y - 10, v], off: [150, 30, 70] });
-  else if (l.kind === "시점") VIEWS.push({ t: l.t, tg: [u, y + 4, v], off: [40, 28, -110] });
-  else VIEWS.push({ t: l.t, tg: [u, y + 4, v], off: [40, 28, 110] });
-}
-// 시점 카메라가 산·나무 속에 들어가지 않게: 양쪽 가운데 땅이 낮은 쪽을 고르고, 땅(나무 포함)보다 40 m 위로
+// 위치 시점은 모두 같은 쪽(선로 진행 방향 오른쪽 뒤)에서 봄 → 버튼을 차례로 눌러도 카메라가 좌우·앞뒤로 뒤집히지 않고 한 방향으로 감
+//  (전에는 뷰마다 땅이 낮은 쪽을 골라 좌우가 바뀌고, 터널 종점은 반대편에서 봐서 왔다 갔다 했음)
 {
-  const hv = meta.L / 2, gAt = (u, v) => { const j = clamp(Math.round((u + meta.half) / meta.step), 0, meta.nu - 1), i = clamp(Math.round((v + hv) / meta.step), 0, meta.nv - 1); return hNow[i * meta.nu + j]; };
-  for (const vw of VIEWS) {
-    if (vw.t === "전경") continue;
-    const [x, y, z] = vw.off, a = gAt(vw.tg[0] + x, vw.tg[2] + z), b = gAt(vw.tg[0] - x, vw.tg[2] + z);
-    if (b < a) vw.off = [-x, y, z];
-    const g = Math.min(a, b), minY = g + 40 - vw.tg[1];
-    if (vw.off[1] < minY) vw.off = [vw.off[0], minY, vw.off[2]];
+  const hv = meta.L / 2, gAt = (u, v) => { const j = clamp(Math.round((u + meta.half) / meta.step), 0, meta.nu - 1), i = clamp(Math.round((v + hv) / meta.step), 0, meta.nv - 1); return Math.max(hNow[i * meta.nu + j], hPlan[i * meta.nu + j]); };
+  for (const l of LABELS) {
+    const i = clamp(Math.round(l.s - meta.sta0), 0, NT - 1), y = TRK.y[i], v = TRK.v[i], u = TRK.u[i];
+    const a = clamp(i - 40, 0, NT - 1), b = clamp(i + 40, 0, NT - 1);
+    const f = new THREE.Vector3(TRK.u[b] - TRK.u[a], 0, TRK.v[b] - TRK.v[a]).normalize(), sd = new THREE.Vector3(f.z, 0, -f.x);   // sd: 진행 방향 오른쪽
+    const B = l.kind === "B" ? 70 : l.kind === "시점" ? 120 : 20, R = l.kind === "B" ? 170 : l.kind === "시점" ? 70 : 120;   // 뒤로 B m, 옆으로 R m
+    const tg = [u, y + (l.kind === "B" ? -10 : 4), v], off = f.clone().multiplyScalar(-B).addScaledVector(sd, R);
+    // 산·나무 속에 들지 않게: 카메라 자리와 선로 사이 땅(나무 포함)보다 45 m 위
+    let g = -1e9; for (let k = 0.3; k <= 1.001; k += 0.35) g = Math.max(g, gAt(tg[0] + off.x * k, tg[2] + off.z * k));
+    off.y = Math.max(l.kind === "B" ? 45 : 40, g + 45 - tg[1]);
+    VIEWS.push({ t: l.kind === "B" ? l.z.name : l.t, tg, off: [off.x, off.y, off.z] });
   }
 }
 VIEWS.sort((a, b) => (a.t === "전경" ? -1e9 : a.tg[2]) - (b.t === "전경" ? -1e9 : b.tg[2]));
@@ -595,6 +594,7 @@ VIEWS.push({ t: "위에서", tg: [0, midY, 0], off: [-40, 2700, 0] });
 VIEWS.push({ t: "열차 따라가기", follow: true });
 let tween = null;
 function goView(vw) {
+  if (SIM) simEnd();   // 시뮬 중 위치 버튼을 누르면 시뮬을 끝내고 그 자리로
   for (const b of $("views").children) b.classList.toggle("on", b.textContent === vw.t);
   if (vw.follow) {
     S.follow = true; S.run = true; $("tr-run").classList.add("on");
@@ -613,6 +613,7 @@ for (const vw of VIEWS) { const b = document.createElement("button"); b.textCont
 
 // ───────────────────────── 켜기·끄기
 function setPlan(on) {
+  if (!on && SIM) simEnd();   // 완공 모습을 끄면 열차가 없으니 시뮬도 끝냄
   S.plan = on; $("t-plan").classList.toggle("on", on);
   const h = on ? hPlan : hNow, pos = tGeo.attributes.position.array;
   for (let k = 0; k < nu * nv; k++) pos[k * 3 + 1] = h[k];
@@ -641,7 +642,7 @@ for (const b of document.querySelectorAll("#time [data-s]")) b.onclick = () => s
 $("tslider").oninput = e => { S.minute = +e.target.value; applyLight(); };
 const togglePlay = () => { S.play = !S.play; $("t-play").classList.toggle("on", S.play); $("t-play").textContent = S.play ? "멈춤" : "재생"; };
 $("t-play").onclick = togglePlay;
-const toggleRun = () => { S.run = !S.run; $("tr-run").classList.toggle("on", S.run); };
+const toggleRun = () => { if (SIM) { $("sim-pause").click(); return; } S.run = !S.run; $("tr-run").classList.toggle("on", S.run); };
 $("tr-run").onclick = toggleRun;
 $("tr-spd").onclick = () => { S.spd = S.spd === 1 ? 2 : S.spd === 2 ? 4 : 1; $("tr-spd").textContent = `${S.spd}×`; };
 $("compass").onclick = () => {   // 북쪽이 화면 위로 오게 카메라를 돌림
@@ -837,12 +838,12 @@ function poseOf() {
   }
   // 카메라가 산·나무 속에 들어가지 않게: 양옆 중 땅이 낮은 쪽, 땅보다 35 m 이상 위
   const gAt = (x, z) => hPlan[clamp(Math.round((z + hv) / step), 0, nv - 1) * nu + clamp(Math.round((x + half) / step), 0, nu - 1)];
-  const air = SIM.cam === "air", base = air ? trackPt(SIM.s - TRAIN_LEN / 2) : h.clone(), back = air ? -230 : -75, side = air ? 90 : 38, up = air ? 210 : 42;
+  const air = SIM.cam === "air", base = air ? trackPt(SIM.s - TRAIN_LEN / 2) : h.clone(), back = air ? -320 : -150, side = air ? 120 : 85, up = air ? 290 : 70;   // 12-14 "좀 멀리서" → 추적 75→150 m 뒤
   tg = base.clone(); if (!air) tg.y += 3;
   const pa = base.clone().addScaledVector(f, back).addScaledVector(lat, side), pb = base.clone().addScaledVector(f, back).addScaledVector(lat, -side);
   if (SIM.side == null) SIM.side = gAt(pb.x, pb.z) < gAt(pa.x, pa.z) ? -1 : 1;   // 한번 정한 쪽은 유지 (흔들림 방지)
   pos = SIM.side > 0 ? pa : pb;
-  pos.y = Math.max(base.y + up, gAt(pos.x, pos.z) + 35);
+  pos.y = Math.max(base.y + up, gAt(pos.x, pos.z) + 45);
   return { pos, tg };
 }
 function nextStop() { return SIM.stops.find(st => !SIM.done.has(st.name) && st.stopS >= SIM.s - 0.5) || null; }
@@ -851,7 +852,7 @@ function simStep(dt, now) {
   const r = SIM;
   if (r.state === "stop") {
     r.hold -= dt;
-    if (r.hold <= 0) { r.state = "run"; r.done.add(r.cur.name); $("simcap").classList.remove("on"); r.cur = null; simCam(r.cam, true); }
+    if (r.hold <= 0) { r.state = "run"; r.done.add(r.cur.name); $("simcap").classList.remove("on"); r.cur = null; }
     return;
   }
   const dts = dt * S.spd, vmax = S.kmh / 3.6, st = nextStop(), d = st ? st.stopS - r.s : Infinity;
@@ -860,8 +861,7 @@ function simStep(dt, now) {
     r.s = st.stopS; r.v = 0; r.state = "stop"; r.cur = st; r.hold = 7;
     $("simcap").innerHTML = `<b>${st.name}</b><span>${st.sub}</span>`; $("simcap").classList.add("on");
     say(st.text);
-    const vw = VIEWS.find(v => v.t === st.name || v.t === `${st.name} 시점`);
-    if (vw && r.cam !== "cab") { const tg = new THREE.Vector3(...vw.tg), p1 = tg.clone().add(new THREE.Vector3(...vw.off)); tween = { t0: now, d: 1600, p0: camera.position.clone(), q0: controls.target.clone(), p1, q1: tg }; }
+    // 정차 중에도 카메라는 열차 뒤 그 자리 (전에는 구조물 시점으로 날아갔다 돌아와 어지러웠음)
   } else r.s = Math.min(NT - 1, r.s + Math.max(r.v, d < Infinity ? 0.4 : 0) * dts);
   S.trainS = r.s;
   const inT = r.cam !== "cab" && (window.__LIN || []).some(([a, b, p0, p1]) => r.s >= p0 + 15 && r.s - TRAIN_LEN <= p1 - 15);
@@ -900,6 +900,10 @@ function loop(now) {
     if (S.trainS > NT + TRAIN_LEN + 40) S.trainS = -40;
   }
   if (train.visible) placeTrain();
+  if (!SIM) {   // 열차 따라가기 중 터널 안: 시뮬과 같이 지형을 비춰 열차가 보이게, 나오면 원래대로
+    const inT = S.follow && S.plan && (window.__LIN || []).some(([a, b, p0, p1]) => S.trainS >= p0 + 15 && S.trainS - TRAIN_LEN <= p1 - 15);
+    if (inT !== !!S._fu) { if (inT) S._fu0 = S.under; S._fu = inT; setUnder(inT || !!S._fu0); }
+  }
   $("tr-kmh").textContent = SIM ? `${fmt(SIM.v * 3.6 * S.spd, 0)} km/h` : `${S.kmh * S.spd} km/h`;
   if (SIM) simUI();
   const prevHead = S._head || trainHead(), head = trainHead(); S._head = head;
@@ -907,12 +911,13 @@ function loop(now) {
     const t = smooth(0, 1, (now - tween.t0) / tween.d), q1 = tween.follow ? head : tween.q1;
     camera.position.lerpVectors(tween.p0, tween.p1, t); controls.target.lerpVectors(tween.q0, q1, t);
     if (t >= 1) tween = null;
-  } else if (SIM && SIM.state === "run") {
+  } else if (SIM) {
     simPose(dt);
   } else if (S.follow) {
     if (S.trainS < 5 || S.trainS > NT + TRAIN_LEN) { /* 상자 밖: 다음 열차를 기다림 */ }
     const d = head.clone().sub(prevHead);
     if (d.length() < 50) { camera.position.add(d); controls.target.add(d); }
+    else goView(VIEWS[VIEWS.length - 1]);   // 열차가 끝까지 가서 처음으로 돌아오면 카메라도 다시 붙음
   }
   controls.update();
   fitShadow(false);
