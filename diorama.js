@@ -48,10 +48,14 @@ const getBuf = async f => {
 };
 const fetchBin = async (f, T) => new T(await getBuf(f));
 $("load-t").textContent = "지형·나무·구조물 불러오는 중";
-const [hNow, hPlan, treeA, structBuf] = await Promise.all([
-  fetchBin("terrain.f32", Float32Array), fetchBin("plan.f32", Float32Array), fetchBin("trees.f32", Float32Array),
-  getBuf("struct.bin"),
+const [hNow, hPlan0, treeA, structBuf, BLDG] = await Promise.all([
+  fetchBin("terrain.f32", Float32Array), meta.planSame ? null : fetchBin("plan.f32", Float32Array), fetchBin("trees.f32", Float32Array),
+  getBuf("struct.bin"), meta.bldg ? fetch(BASE + "bldg.json" + VQ).then(r => r.json()).catch(() => []) : [],
 ]);
+const hPlan = hPlan0 || hNow.slice();   // 지하 구간 현장: 완공 지형 = 현재 지형
+if (meta.veh && meta.veh.def) S.kmh = meta.veh.def.kmh;
+const VEHS = meta.veh ? meta.veh.short : "KTX";
+if (meta.short) $("ttl").querySelector("b").textContent = meta.short;
 const { nu, nv, step, half, L } = meta, hv = L / 2, base = meta.base;
 const TRK = meta.track, NT = TRK.u.length;
 const staAt = v => meta.sta0 + (v + hv) / L * (meta.sta1 - meta.sta0);
@@ -111,6 +115,12 @@ const tGeo = new THREE.BufferGeometry();
   tGeo.setIndex(new THREE.BufferAttribute(terrainIndex(hPlan), 1));
   tGeo.computeBoundingSphere();
 }
+// 진짜 갱구인지: 그 선로 점 위 지형까지 15 m 안쪽 (옥정포천처럼 상자 끝이 땅속 깊은 터널이면 갱구 처리를 하지 않음)
+function isPortal(k) {
+  const TR = meta.track, i = clamp(Math.round((TR.v[k] + hv) / step), 0, nv - 1), j = clamp(Math.round((TR.u[k] + half) / step), 0, nu - 1);
+  return hNow[i * nu + j] - TR.y[k] < 15;
+}
+function PORTAL_LIN() { return (window.__LIN || []).map(([a, b, p0, p1]) => [a, b, p0, p1, isPortal(p0), isPortal(p1)]); }
 // 터널 뚫기: 지형 칸이 터널 단면(라이닝 바깥 R + 0.6 m) 안에 들면 그 칸을 비워 갱구에 구멍이 나게
 function terrainIndex(h) {
   const TR = meta.track, LN = meta.lining || { rOut: 3.85, yc: 3.76 }, R = LN.rOut + 0.6, nT = TR.v.length;
@@ -122,9 +132,9 @@ function terrainIndex(h) {
     const k = rowK[i];
     // 갱구에서 바깥 8 m ~ 안쪽 40 m만 뚫음. 갱구부 BIM 관이 있는 곳(바깥 8 m ~ 안쪽 a/b)은 그 굵기(5.25 m + 0.6 m)로
     let Rk = 0;
-    for (const [a, b, p0, p1] of window.__LIN || []) {
-      if (k >= p0 - 8 && k <= p0 + 40) Rk = Math.max(Rk, k <= a ? 5.85 : R);
-      if (k <= p1 + 8 && k >= p1 - 40) Rk = Math.max(Rk, k >= b ? 5.85 : R);
+    for (const [a, b, p0, p1, g0, g1] of PORTAL_LIN()) {
+      if (g0 && k >= p0 - 8 && k <= p0 + 40) Rk = Math.max(Rk, k <= a ? 5.85 : R);
+      if (g1 && k <= p1 + 8 && k >= p1 - 40) Rk = Math.max(Rk, k >= b ? 5.85 : R);
     }
     if (!Rk) continue;
     for (let j = 0; j < nu; j++) {
@@ -206,6 +216,8 @@ for (const p of meta.parts) {
 }
 
 const P = i => new THREE.Vector3(TRK.u[i], TRK.y[i], TRK.v[i]);
+const RAIL_TOP = meta.sec ? meta.sec.rail.top / 1000 : 0.784;   // 레일 윗면 높이 (F.L 위 m): 6-1 784 mm, 옥정포천 550 mm
+const HW = i => meta.double ? meta.hw[clamp(Math.round(i), 0, NT - 1)] : 0;   // 복선 반간격 m (선로 중심 → 각 궤도 중심)
 // ───────────────────────── 터널 라이닝: BIM 단면 치수로 선형을 따라 매끈하게 (BIM을 그대로 줄이면 우글거림)
 {
   const L = meta.lining || { rOut: 3.85, rIn: 3.45, yc: 3.76, yb: 0.97 }, SEG = 28;
@@ -237,9 +249,12 @@ const P = i => new THREE.Vector3(TRK.u[i], TRK.y[i], TRK.v[i]);
   const ringEnd = [];   // 굵기가 바뀌는 곳을 막는 링 (안 R 3.45 → 5.25 m)
   window.__LIN = [];
   let i = 0;
+  // 개착 정거장 구간은 박스 구조물(BIM)이라 라이닝을 그리지 않음 (옥정포천 204 정거장)
+  const noLin = k => meta.zones.some(z => z.kind === "S" && /정거장/.test(z.name) && meta.sta0 + k >= z.s0 && meta.sta0 + k <= z.s1);
+  const isT = k => TRK.k[k] === "T" && !noLin(k);
   while (i < NT - 1) {
-    if (TRK.k[i] !== "T") { i++; continue; }
-    let j = i; while (j < NT - 1 && TRK.k[j + 1] === "T") j++;
+    if (!isT(i)) { i++; continue; }
+    let j = i; while (j < NT - 1 && isT(j + 1)) j++;
     const eA = inward(i, 1), eB = inward(j, -1);
     const iA = Math.min(j, i + eA), jB = Math.max(iA, j - eB);
     window.__LIN.push([iA, jB, i, j]);
@@ -255,11 +270,23 @@ const P = i => new THREE.Vector3(TRK.u[i], TRK.y[i], TRK.v[i]);
     });
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
-    const s = meta.sta0 + (i + j) / 2, z = meta.zones.find(z => z.kind === "T" && z.s0 <= s && z.s1 >= s);
+    const s = meta.sta0 + (i + j) / 2, zs = meta.zones.filter(z => z.kind === "T" && z.s1 > meta.sta0 + i && z.s0 < meta.sta0 + j), z = zs.length === 1 ? zs[0] : zs.length ? { name: "본선 터널" } : null;
     const m = new THREE.Mesh(g, linMat.clone()); m.receiveShadow = true;
     m.userData = { name: `${z ? z.name : "터널"} 라이닝`, kind: "터널" };
     scene.add(m); structMeshes.push(m);
     i = j + 1;
+  }
+  if (L.floor) {
+    const w = L.rIn - 0.05, fl = [[-w, L.yb], [-3.6, L.yb], [-3.6, 0], [3.6, 0], [3.6, L.yb], [w, L.yb], [w, -0.3], [-w, -0.3]];
+    for (const [a, b] of window.__LIN) {
+      const pos = [], idx = [], n2 = fl.length, ids = []; for (let k = a; k < b; k += 3) ids.push(k); ids.push(b);
+      ids.forEach((k, si) => { const k0 = Math.max(0, k - 2), k1 = Math.min(NT - 1, k + 2), t = P(k1).sub(P(k0)); t.y = 0; t.normalize(); const lat = new THREE.Vector3(-t.z, 0, t.x), c = P(k);
+        for (const [x, y] of fl) pos.push(c.x + lat.x * x, c.y + y, c.z + lat.z * x);
+        if (si) for (let e = 0; e < n2; e++) { const p = (si - 1) * n2 + e, q = (si - 1) * n2 + (e + 1) % n2, r = si * n2 + (e + 1) % n2, d = si * n2 + e; idx.push(p, q, r, p, r, d); } });
+      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: srgb(0.62, 0.61, 0.58), roughness: 0.9, side: THREE.DoubleSide })); m.receiveShadow = true;
+      m.userData = { name: "터널 바닥 콘크리트·통로", kind: "터널" }; scene.add(m); structMeshes.push(m);
+    }
   }
   // 링: 매끈한 라이닝 안쪽 단면(벽 아래 → 아치 → 벽 아래)과 같은 각도로 5.25 m까지
   const RB = 5.25, SEG2 = 28, inner = [], outer = [];
@@ -284,7 +311,7 @@ const P = i => new THREE.Vector3(TRK.u[i], TRK.y[i], TRK.v[i]);
 // 갱구 앞 U자 옹벽 안: 계획지형이 선로보다 높게 덮고 있으면 노반 높이(F.L−0.1 m)로 낮춤 (갱구 밖 30 m, 선로 중심 4.2 m 안)
 {
   let low = 0;
-  for (const [a, b, p0, p1] of window.__LIN || []) for (const [k0, k1] of [[p0 - 30, a], [b, p1 + 30]]) for (let k = Math.max(0, k0); k <= Math.min(NT - 1, k1); k++) {
+  for (const [a, b, p0, p1, g0, g1] of PORTAL_LIN()) for (const [k0, k1] of [...(g0 ? [[p0 - 30, a]] : []), ...(g1 ? [[b, p1 + 30]] : [])]) for (let k = Math.max(0, k0); k <= Math.min(NT - 1, k1); k++) {
     const i = Math.round((TRK.v[k] + hv) / step); if (i < 0 || i >= nv) continue;
     for (let j = 0; j < nu; j++) {
       if (Math.abs(-half + j * step - TRK.u[k]) > 4.2) continue;
@@ -301,7 +328,7 @@ const P = i => new THREE.Vector3(TRK.u[i], TRK.y[i], TRK.v[i]);
   const tgt = new Float32Array(nu * nv).fill(-1e9), side = new Int8Array(nv);   // side: 덮어도 되는 줄(터널 쪽)
   const kOf = v => { let lo = 0, hi = NT - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (TRK.v[m] < v) lo = m; else hi = m; } return lo; };
   const put = (u, v, y) => { const i = Math.round((v + hv) / step), j = Math.round((u + half) / step); if (i < 0 || j < 0 || i >= nv || j >= nu) return; const q = i * nu + j; if (y > tgt[q]) tgt[q] = y; };
-  const zonesT = (window.__LIN || []).map(([a, b, p0, p1]) => [[p0 + 2, p0 + 60], [p1 - 60, p1 - 2]]).flat();
+  const zonesT = PORTAL_LIN().map(([a, b, p0, p1, g0, g1]) => [...(g0 ? [[p0 + 2, p0 + 60]] : []), ...(g1 ? [[p1 - 60, p1 - 2]] : [])]).flat();
   const inZ = k => zonesT.some(([x, y]) => k >= x && k <= y);
   for (const [x, y] of zonesT) for (let k = Math.max(0, x); k <= Math.min(NT - 1, y); k++) {
     const i = Math.round((TRK.v[k] + hv) / step); if (i >= 0 && i < nv) side[i] = 1;
@@ -338,7 +365,8 @@ function sweep(profile, mm, kinds, closed = true, every = 4, dx = 0, dz = 0) {
       const k0 = Math.max(0, k - 1), k1 = Math.min(NT - 1, k + 1);
       const t = P(k1).sub(P(k0)); t.y = 0; t.normalize();
       const lat = new THREE.Vector3(-t.z, 0, t.x), c = P(Math.min(k, NT - 1));
-      return profile.map(([x, z]) => c.clone().addScaledVector(lat, (x + dx) * mm).add(new THREE.Vector3(0, (z + dz) * mm, 0)));
+      const ox = typeof dx === "function" ? dx(Math.min(k, NT - 1)) : dx;
+      return profile.map(([x, z]) => c.clone().addScaledVector(lat, (x + ox) * mm).add(new THREE.Vector3(0, (z + dz) * mm, 0)));
     });
     const n = profile.length, m = closed ? n : n - 1;
     for (let s = 0; s < secs.length - 1; s++) for (let e = 0; e < m; e++) {
@@ -356,13 +384,25 @@ const trackGrp = new THREE.Group(); scene.add(trackGrp);
   const conc = new THREE.MeshStandardMaterial({ color: srgb(0.78, 0.77, 0.74), roughness: 0.9, side: THREE.DoubleSide, flatShading: true });
   const steel = new THREE.MeshStandardMaterial({ color: srgb(0.42, 0.40, 0.38), roughness: 0.35, metalness: 0.8, side: THREE.DoubleSide });
   const add = (g, m) => { const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; trackGrp.add(o); };
-  add(sweep(SEC.hsbE, 0.001, "E"), conc);
-  add(sweep(SEC.tclE, 0.001, "ET"), conc);
-  add(sweep(SEC.tclB, 0.001, "B"), conc);
-  for (const sg of [-1, 1]) add(sweep(SEC.rail, 0.001, "ETB", true, 5, sg * SEC.railX, SEC.railBase), steel);
-  // 침목 (블록) 650 mm 간격, 레일 양쪽
+  // 복선: 선로마다 (진행 방향 오른쪽 +, 왼쪽 −) 반간격 HW(점마다) 만큼 옆으로. 단선은 가운데 하나
+  const TS = meta.double ? [-1, 1] : [0];
+  if (meta.double) {
+    const sc = meta.sec, tcl = sc.tcl, sl0 = sc.sleeper, rl = sc.rail;
+    SEC.railX = rl.x; SEC.railBase = rl.top - rl.h; SEC.sl = { x: sl0.x, w: sl0.w, d: 290, z0: sl0.z0, z1: sl0.z1, pitch: sl0.pitch };
+    for (const t of TS) {
+      const off = k => t * HW(k) * 1000;
+      add(sweep(tcl, 0.001, "ETB", true, 4, off), conc);
+      for (const sg of [-1, 1]) add(sweep(SEC.rail, 0.001, "ETB", true, 5, k => off(k) + sg * SEC.railX, SEC.railBase), steel);
+    }
+  } else {
+    add(sweep(SEC.hsbE, 0.001, "E"), conc);
+    add(sweep(SEC.tclE, 0.001, "ET"), conc);
+    add(sweep(SEC.tclB, 0.001, "B"), conc);
+    for (const sg of [-1, 1]) add(sweep(SEC.rail, 0.001, "ETB", true, 5, sg * SEC.railX, SEC.railBase), steel);
+  }
+  // 침목 (블록) 간격 pitch, 레일 양쪽, 선로마다
   const sl = SEC.sl, n = Math.floor((NT - 1) / (sl.pitch / 1000));
-  const im = new THREE.InstancedMesh(new THREE.BoxGeometry(sl.w / 1000, (sl.z1 - sl.z0) / 1000, sl.d / 1000), conc, n * 2);
+  const im = new THREE.InstancedMesh(new THREE.BoxGeometry(sl.w / 1000, (sl.z1 - sl.z0) / 1000, sl.d / 1000), conc, n * 2 * TS.length);
   const M = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(1, 1, 1);
   let c = 0;
   for (let k = 0; k < n; k++) {
@@ -370,8 +410,8 @@ const trackGrp = new THREE.Group(); scene.add(trackGrp);
     const p = P(i).lerp(P(i + 1), f), t = P(i + 1).sub(P(i)); t.y = 0; t.normalize();
     q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(t.x, t.z));
     const lat = new THREE.Vector3(-t.z, 0, t.x);
-    for (const sg of [-1, 1]) {
-      M.compose(p.clone().addScaledVector(lat, sg * sl.x / 1000).add(new THREE.Vector3(0, (sl.z0 + sl.z1) / 2000, 0)), q, sc);
+    for (const ts of TS) for (const sg of [-1, 1]) {
+      M.compose(p.clone().addScaledVector(lat, ts * HW(i) + sg * sl.x / 1000).add(new THREE.Vector3(0, (sl.z0 + sl.z1) / 2000, 0)), q, sc);
       im.setMatrixAt(c++, M);
     }
   }
@@ -438,6 +478,25 @@ function buildWalls(h) {
   wallGrp.add(plinth);
 }
 
+// ───────────────────────── 건물 (브이월드 건축물정보 바닥 모양 + 높이). 한 덩어리로 합쳐 그림, 누르면 이름·높이
+const bldgMesh = (() => {
+  if (!BLDG || !BLDG.length) return null;
+  const pos = [], fb = [];
+  for (let bi = 0; bi < BLDG.length; bi++) {
+    const b = BLDG[bi], r = b.r, n = r.length / 2; if (n < 3) continue;
+    const pts = []; for (let k = 0; k < n; k++) pts.push(new THREE.Vector2(r[k * 2], r[k * 2 + 1]));
+    if (THREE.ShapeUtils.isClockWise(pts)) pts.reverse();
+    const y0 = b.b, y1 = b.b + 0.3 + b.h, f0 = pos.length / 9;
+    for (const [a, c, d] of THREE.ShapeUtils.triangulateShape(pts, [])) pos.push(pts[a].x, y1, pts[a].y, pts[d].x, y1, pts[d].y, pts[c].x, y1, pts[c].y);
+    for (let k = 0; k < n; k++) { const a = pts[k], c = pts[(k + 1) % n]; pos.push(a.x, y0, a.y, c.x, y0, c.y, c.x, y1, c.y, a.x, y0, a.y, c.x, y1, c.y, a.x, y1, a.y); }
+    for (let f = f0; f < pos.length / 9; f++) fb.push(bi);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: srgb(0.80, 0.79, 0.76), roughness: 0.85, flatShading: true, side: THREE.DoubleSide }));
+  m.castShadow = m.receiveShadow = true; m.userData = { name: "건물", kind: "건물", fb: Uint32Array.from(fb) }; m.name = "건물"; scene.add(m);
+  return m;
+})();
+
 // ───────────────────────── 나무 (점군에서 찾은 위치·높이·수관폭). 형상은 trees.js
 const TREES = makeTrees(scene, treeA, srgb);
 const layoutTrees = () => TREES.update(camera.position, S, true);
@@ -482,18 +541,50 @@ const TMAT = {
   blue: new THREE.MeshStandardMaterial({ color: srgb(0.10, 0.30, 0.62), roughness: 0.4, clippingPlanes: clip, side: THREE.DoubleSide }),
   dark: new THREE.MeshStandardMaterial({ color: srgb(0.12, 0.12, 0.13), roughness: 0.5, clippingPlanes: clip, side: THREE.DoubleSide }),
 };
-const CARS = [22, 18.7, 18.7, 18.7, 18.7, 18.7, 18.7, 22], GAP = 0.9;
+// 전동차 (7호선 형태 단순 모형): 상자 모양 스테인리스 차체, 한쪽 문 4개, 올리브 띠, 앞면 큰 창. 차량 19.5 m
+const METRO = !!(meta.veh && meta.veh.kind === "metro");
+const PROFM = chaikin([[-1.42, 0.95], [1.42, 0.95], [1.56, 1.1], [1.58, 1.4], [1.58, 3.05], [1.53, 3.45], [1.32, 3.66], [0.9, 3.76], [0, 3.8], [-0.9, 3.76], [-1.32, 3.66], [-1.53, 3.45], [-1.58, 3.05], [-1.58, 1.4], [-1.56, 1.1]], 1);
+function metroGeoms(Lc, cabF, cabB) {
+  const body = [], win = [], blue = [], dark = [], h = Lc / 2;
+  const q = (A, a, b, c, d) => A.push(a, b, c, a, c, d);
+  const sa = PROFM.map(([y, z]) => [-h, y, z]), sb = PROFM.map(([y, z]) => [h, y, z]), n = PROFM.length;
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; q(body, sa[i], sb[i], sb[j], sa[j]); }
+  for (const [S2, x] of [[sa, -h], [sb, h]]) { const c = [x, 0, 2.3]; for (let i = 0; i < n; i++) { const j = (i + 1) % n; x > 0 ? body.push(c, S2[i], S2[j]) : body.push(c, S2[j], S2[i]); } }
+  const side = (A, x0, x1, z0, z1, k = 1.59) => { for (const sg of [1, -1]) { const y = sg * k; q(A, [x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]); } };
+  const DOORS = [-0.36, -0.12, 0.12, 0.36].map(k => k * Lc);
+  const xs = [-h + (cabB ? 2.2 : 0.8), ...DOORS.flatMap(c => [c - 0.75, c + 0.75]), h - (cabF ? 2.2 : 0.8)];
+  for (let k = 0; k + 1 < xs.length; k += 2) { const a = xs[k] + 0.3, b = xs[k + 1] - 0.3; if (b - a > 0.6) side(win, a, b, 1.95, 3.0); }
+  for (const c of DOORS) { side(dark, c - 0.66, c + 0.66, 1.0, 3.15, 1.585); side(win, c - 0.55, c - 0.06, 2.0, 2.95, 1.595); side(win, c + 0.06, c + 0.55, 2.0, 2.95, 1.595); }
+  side(blue, -h + 0.05, h - 0.05, 1.5, 1.82); side(blue, -h + 0.05, h - 0.05, 3.25, 3.36);
+  for (const [isF, on] of [[1, cabF], [-1, cabB]]) if (on) {   // 운전실 앞면: 큰 앞창 · 행선 표시 · 띠 · 전조등
+    const fx = isF * (h + 0.02), fq = (A, y0, y1, z0, z1) => isF > 0 ? q(A, [fx, y0, z0], [fx, y1, z0], [fx, y1, z1], [fx, y0, z1]) : q(A, [fx, y1, z0], [fx, y0, z0], [fx, y0, z1], [fx, y1, z1]);
+    fq(win, -1.25, 1.25, 2.15, 3.42); fq(dark, -0.7, 0.7, 3.47, 3.72); fq(blue, -1.5, 1.5, 1.5, 1.82);
+    for (const sg of [1, -1]) fq(win, sg * 1.05 - 0.18, sg * 1.05 + 0.18, 1.05, 1.3);
+    side(win, isF * h - (isF > 0 ? 1.9 : -0.5), isF * h - (isF > 0 ? 0.5 : -1.9), 2.15, 3.05);
+  }
+  for (const xb of [-h + 3, h - 3]) {   // 대차
+    const v = (x, y, z) => [x, y, z], x0 = xb - 1.5, x1 = xb + 1.5, y0 = -1.15, y1 = 1.15, z0 = 0.2, z1 = 0.92;
+    q(dark, v(x0, y0, z1), v(x1, y0, z1), v(x1, y0, z0), v(x0, y0, z0)); q(dark, v(x0, y1, z0), v(x1, y1, z0), v(x1, y1, z1), v(x0, y1, z1));
+    q(dark, v(x0, y0, z0), v(x1, y0, z0), v(x1, y1, z0), v(x0, y1, z0));
+  }
+  const mk = A => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(A.flat()), 3)); g.computeVertexNormals(); return g; };
+  return { body: mk(body), win: mk(win), blue: mk(blue), dark: mk(dark) };
+}
+if (METRO) { TMAT.body.color.copy(srgb(0.84, 0.86, 0.88)); TMAT.body.metalness = 0.45; TMAT.body.roughness = 0.32; TMAT.blue.color.copy(srgb(0.42, 0.48, 0.07)); }
+const CARS = METRO ? Array(meta.veh.def.cars || 8).fill(19.5) : [22, 18.7, 18.7, 18.7, 18.7, 18.7, 18.7, 22], GAP = METRO ? 0.6 : 0.9;
 const TRAIN_LEN = CARS.reduce((a, b) => a + b, 0) + GAP * (CARS.length - 1);
 const train = new THREE.Group(); scene.add(train);
 const carObjs = CARS.map((Lc, i) => {
-  const g = carGeoms(Lc, i === 0, i === CARS.length - 1), o = new THREE.Group();
+  const g = METRO ? metroGeoms(Lc, i === 0, i === CARS.length - 1) : carGeoms(Lc, i === 0, i === CARS.length - 1), o = new THREE.Group();
   for (const k of ["body", "win", "blue", "dark"]) { const m = new THREE.Mesh(g[k], TMAT[k]); m.castShadow = k === "body"; m.receiveShadow = true; o.add(m); }
   o.matrixAutoUpdate = false; train.add(o);
   return { o, Lc };
 });
-function trackPt(s) {   // 궤도 시작에서 s m 지점 (범위 밖은 끝 방향으로 늘림)
+function trackPt(s) {   // 궤도 시작에서 s m 지점 (범위 밖은 끝 방향으로 늘림). 복선이면 열차가 달리는 진행 방향 왼쪽 선로 중심
   const i = clamp(Math.floor(s), 0, NT - 2), f = s - i, a = P(i), b = P(i + 1);
-  return a.lerp(b, f);
+  const p = a.clone().lerp(b, f);
+  if (meta.double) { const t = b.sub(a); t.y = 0; t.normalize(); p.x += t.z * HW(i); p.z += -t.x * HW(i); }   // 왼쪽 = (t.z, 0, −t.x)
+  return p;
 }
 const _f = new THREE.Vector3(), _l = new THREE.Vector3(), _u = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0), _M = new THREE.Matrix4();
 function placeTrain() {
@@ -501,7 +592,7 @@ function placeTrain() {
   for (const c of carObjs) {
     const sf = s, sb = s - c.Lc, a = trackPt(sf), b = trackPt(sb);
     _f.subVectors(a, b).normalize(); _l.crossVectors(UP, _f).normalize(); _u.crossVectors(_f, _l);
-    const mid = a.add(b).multiplyScalar(0.5); mid.y += 0.784;
+    const mid = a.add(b).multiplyScalar(0.5); mid.y += RAIL_TOP;
     _M.makeBasis(_f, _l, _u).setPosition(mid);
     c.o.matrix.copy(_M); c.o.matrixWorldNeedsUpdate = true;
     s -= c.Lc + GAP;
@@ -555,7 +646,9 @@ for (const z of meta.zones) {
   const inBox = s => s >= meta.sta0 && s <= meta.sta1;
   const iAt = s => clamp(Math.round(s - meta.sta0), 0, NT - 1);
   if (z.kind === "B") { const s = (z.s0 + z.s1) / 2, i = iAt(s); LABELS.push({ t: z.name, sub: `L=${fmt(z.s1 - z.s0, 0)} m`, p: new THREE.Vector3(TRK.u[i], TRK.y[i] + 14, TRK.v[i]), kind: "B", z, s }); }
-  if (z.kind === "T") for (const [s, w] of [[z.s0, "시점"], [z.s1, "종점"]]) if (inBox(s)) { const i = iAt(s); LABELS.push({ t: `${z.name} ${w}`, sub: staTxt(s), p: new THREE.Vector3(TRK.u[i], TRK.y[i] + 22, TRK.v[i]), kind: w, z, s }); }
+  if (z.kind === "S" && inBox((z.s0 + z.s1) / 2)) { const s = (z.s0 + z.s1) / 2, i = iAt(s), gi = clamp(Math.round((TRK.v[i] + hv) / step), 0, nv - 1), gj = clamp(Math.round((TRK.u[i] + half) / step), 0, nu - 1);
+    LABELS.push({ t: z.name, sub: `${staTxt(z.s0)} · L=${fmt(z.s1 - z.s0, 0)} m`, p: new THREE.Vector3(TRK.u[i], Math.max(TRK.y[i] + 14, hNow[gi * nu + gj] + 12), TRK.v[i]), kind: "B", z, s }); }
+  if (z.kind === "T") for (const [s, w] of [[z.s0, "시점"], [z.s1, "종점"]]) if (inBox(s) && isPortal(iAt(s))) { const i = iAt(s); LABELS.push({ t: `${z.name} ${w}`, sub: staTxt(s), p: new THREE.Vector3(TRK.u[i], TRK.y[i] + 22, TRK.v[i]), kind: w, z, s }); }
 }
 for (const l of LABELS) { l.el = document.createElement("div"); l.el.className = "lab"; l.el.innerHTML = `${l.t}<span class="num">${l.sub}</span>`; $("labels").appendChild(l.el); }
 const _v = new THREE.Vector3();
@@ -573,19 +666,21 @@ function drawLabels() {
 const midY = (base + Math.max(...TRK.y)) / 2;
 const ZK = Math.max(1, meta.L / 2150);   // 상자 길이에 맞춰 전경 거리
 const VIEWS = [{ t: "전경", tg: [0, midY, 0], off: [1900 * ZK, 1750 * ZK, 1650 * ZK] }];
-// 위치 시점은 모두 같은 쪽(선로 진행 방향 오른쪽 뒤)에서 봄 → 버튼을 차례로 눌러도 카메라가 좌우·앞뒤로 뒤집히지 않고 한 방향으로 감
+// 위치 시점은 모두 같은 쪽(선로 진행 방향 왼쪽 뒤)에서 봄 → 버튼을 차례로 눌러도 카메라가 좌우·앞뒤로 뒤집히지 않고 한 방향으로 감
 //  (전에는 뷰마다 땅이 낮은 쪽을 골라 좌우가 바뀌고, 터널 종점은 반대편에서 봐서 왔다 갔다 했음)
 {
   const hv = meta.L / 2, gAt = (u, v) => { const j = clamp(Math.round((u + meta.half) / meta.step), 0, meta.nu - 1), i = clamp(Math.round((v + hv) / meta.step), 0, meta.nv - 1); return Math.max(hNow[i * meta.nu + j], hPlan[i * meta.nu + j]); };
   for (const l of LABELS) {
     const i = clamp(Math.round(l.s - meta.sta0), 0, NT - 1), y = TRK.y[i], v = TRK.v[i], u = TRK.u[i];
     const a = clamp(i - 40, 0, NT - 1), b = clamp(i + 40, 0, NT - 1);
-    const f = new THREE.Vector3(TRK.u[b] - TRK.u[a], 0, TRK.v[b] - TRK.v[a]).normalize(), sd = new THREE.Vector3(f.z, 0, -f.x);   // sd: 진행 방향 오른쪽
+    const f = new THREE.Vector3(TRK.u[b] - TRK.u[a], 0, TRK.v[b] - TRK.v[a]).normalize(), sd = new THREE.Vector3(f.z, 0, -f.x);   // sd: 진행 방향 왼쪽 (three.js에서 +z를 볼 때 +x가 왼쪽)
     const B = l.kind === "B" ? 70 : l.kind === "시점" ? 120 : 20, R = l.kind === "B" ? 170 : l.kind === "시점" ? 70 : 120;   // 뒤로 B m, 옆으로 R m
     const tg = [u, y + (l.kind === "B" ? -10 : 4), v], off = f.clone().multiplyScalar(-B).addScaledVector(sd, R);
     // 산·나무 속에 들지 않게: 카메라 자리와 선로 사이 땅(나무 포함)보다 45 m 위
+    const UG = l.z && l.z.kind === "S";   // 땅속 정거장·환기구·작업구: 지표 위 높이에서 비스듬히 내려다봄 (지하 보기와 함께)
+    if (UG) { off.copy(f.clone().multiplyScalar(-150).addScaledVector(sd, 230)); tg[1] = y + 6; }
     let g = -1e9; for (let k = 0.3; k <= 1.001; k += 0.35) g = Math.max(g, gAt(tg[0] + off.x * k, tg[2] + off.z * k));
-    off.y = Math.max(l.kind === "B" ? 45 : 40, g + 45 - tg[1]);
+    off.y = Math.max(l.kind === "B" ? 45 : 40, g + (UG ? 130 : 45) - tg[1]);
     VIEWS.push({ t: l.kind === "B" ? l.z.name : l.t, tg, off: [off.x, off.y, off.z] });
   }
 }
@@ -630,12 +725,13 @@ function setUnder(on) {
   wallMat.transparent = on; wallMat.opacity = on ? 0.35 : 1; wallMat.depthWrite = !on; wallMat.needsUpdate = true;
   // 지하 보기 중에는 나무를 숨기고 라이닝을 밝은 색으로 (나무가 지형 위를 덮어 라이닝이 안 보였음)
   for (const m of TREES.meshes) m.visible = S.tree && !on;
+  if (bldgMesh) { const bm = bldgMesh.material; bm.transparent = on; bm.opacity = on ? 0.22 : 1; bm.depthWrite = !on; bm.needsUpdate = true; }
   for (const m of structMeshes) if (m.userData.kind === "터널") { m.material.emissive.copy(on ? srgb(0.35, 0.30, 0.18) : srgb(0, 0, 0)); m.renderOrder = on ? 2 : 0;
     m.material.transparent = on; m.material.opacity = on ? 0.45 : 1; m.material.depthWrite = !on; m.material.needsUpdate = true; }
 }
 function setSeason(i) { S.season = i; for (const b of document.querySelectorAll("#time [data-s]")) b.classList.toggle("on", +b.dataset.s === i); applyLight(); layoutTrees(); }
 $("t-plan").onclick = () => setPlan(!S.plan);
-$("t-under").onclick = () => setUnder(!S.under);
+$("t-under").onclick = () => { if (SIM) SIM.under0 = !S.under; setUnder(!S.under); };   // 시뮬 중에 누르면 끝난 뒤에도 그 상태
 $("t-tree").onclick = () => { S.tree = !S.tree; $("t-tree").classList.toggle("on", S.tree); for (const m of TREES.meshes) m.visible = S.tree && !S.under; };
 $("t-label").onclick = () => { S.label = !S.label; $("t-label").classList.toggle("on", S.label); };
 for (const b of document.querySelectorAll("#time [data-s]")) b.onclick = () => setSeason(+b.dataset.s);
@@ -674,7 +770,7 @@ function pick(e) {
   const r = canvas.getBoundingClientRect();
   mouse.set((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(mouse, camera);
-  const objs = [...(S.plan ? structMeshes.filter(m => S.under || m.userData.kind !== "터널") : []), ...(S.under ? [] : [terrain])];
+  const objs = [...(S.plan ? structMeshes.filter(m => S.under || m.userData.kind !== "터널") : []), ...(S.under ? [] : [terrain, ...(bldgMesh ? [bldgMesh] : [])])];
   return ray.intersectObjects(objs, false)[0];
 }
 canvas.addEventListener("click", e => {
@@ -685,8 +781,9 @@ canvas.addEventListener("click", e => {
   const side = Math.abs(off) < 0.5 ? "선로 중심" : `중심에서 ${off > 0 ? "오른쪽" : "왼쪽"} ${fmt(Math.abs(off), 1)} m`;
   const el = p.y + meta.Y0;
   let h = "";
-  if (hit.object === terrain) h = `<b>${S.plan ? "계획 지형" : "드론 점군 지형"}</b><br>EL ${fmt(el, 2)} m`;
-  else h = `<b>${hit.object.userData.name}</b> <span style="color:#5f5a52">${KIND_TXT[hit.object.userData.kind] || ""}</span><br>EL ${fmt(el, 2)} m (BIM 가표고 −100 m 적용)`;
+  if (hit.object === terrain) h = `<b>${meta.planSame ? "지형 (SRTM 30 m)" : S.plan ? "계획 지형" : "드론 점군 지형"}</b><br>EL ${fmt(el, 2)} m`;
+  else if (hit.object === bldgMesh) { const b = BLDG[bldgMesh.userData.fb[hit.faceIndex]]; h = `<b>${b.n || "건물"}</b> <span style="color:#5f5a52">${b.u || ""}</span><br>높이 ${fmt(b.h, 1)} m${b.f ? ` · 지상 ${b.f}층` : ""}<br>지붕 EL ${fmt(b.b + 0.3 + b.h + meta.Y0, 1)} m`; }
+  else h = `<b>${hit.object.userData.name}</b> <span style="color:#5f5a52">${KIND_TXT[hit.object.userData.kind] || hit.object.userData.kind || ""}</span><br>EL ${fmt(el, 2)} m (BIM 가표고 −100 m 적용)`;
   h += `<br><span class="num">${staTxt(sta)} 부근 · ${side}</span><br>F.L ${fmt(TRK.y[i] + meta.Y0, 2)} m (실제 EL)`;
   tip.innerHTML = h; tip.style.display = "block";
   tip.style.left = `${Math.min(e.clientX + 14, innerWidth - 310)}px`; tip.style.top = `${Math.min(e.clientY + 14, innerHeight - 110)}px`;
@@ -700,12 +797,23 @@ canvas.addEventListener("dblclick", e => {
 
 // 제작 기준
 function infoHtml() {
-  const z = meta.zones.map(z => `<tr><td>${{ T: "터널", B: "교량", E: "토공" }[z.kind] || ""}</td><td>${z.name} <span class="num">${staTxt(z.s0)} ~ ${staTxt(z.s1)}</span></td></tr>`).join("");
+  const z = meta.zones.map(z => `<tr><td>${{ T: "터널", B: "교량", E: "토공", S: /정거장/.test(z.name) ? "정거장" : /환기구/.test(z.name) ? "환기구" : /작업구/.test(z.name) ? "작업구" : "구조물" }[z.kind] || ""}</td><td>${z.name} <span class="num">${staTxt(z.s0)} ~ ${staTxt(z.s1)}</span></td></tr>`).join("");
   return `<h2>${meta.title} ${staTxt(meta.sta0)} ~ ${staTxt(meta.sta1)}</h2>
-  <p>선로를 따라 길이 ${fmt(L, 0)} m, 폭 ${fmt(half * 2, 0)} m를 잘라 만든 모형입니다. 선로는 단선이며 열차는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 달립니다.</p>
+  <p>선로를 따라 길이 ${fmt(L, 0)} m, 폭 ${fmt(half * 2, 0)} m를 잘라 만든 모형입니다. ${meta.double ? `선로는 복선이며 ${VEHS}는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 진행 방향 왼쪽 선로를 달립니다.` : `선로는 단선이며 열차는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 달립니다.`}${meta.ground && meta.ground.cover ? ` 전 구간 땅속이며 선로 위 흙 두께는 ${fmt(meta.ground.cover[0], 0)} ~ ${fmt(meta.ground.cover[1], 0)} m입니다(SRTM 지형 기준).` : ""}</p>
   <table>${z}</table>
   <h3>자료</h3>
-  <table>
+  <table>${meta.planSame ? `
+    <tr><td>지형</td><td>${meta.src.ground}. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m</td></tr>
+    <tr><td>영상</td><td>${meta.src.ortho}. 계절 색은 영상에 색을 입힌 것</td></tr>
+    <tr><td>건물</td><td>${fmt(meta.bldg || 0, 0)}동. ${meta.src.bldg}. 바닥은 둘레 지형 가장 낮은 곳</td></tr>
+    <tr><td>나무</td><td>${fmt(meta.trees, 0)}그루. ${meta.src.trees}</td></tr>
+    ${meta.water ? `<tr><td>물</td><td>${meta.water.src}, ${fmt(meta.water.m2, 0)} m². 실제 물길·수위와 다를 수 있음</td></tr>` : ""}
+    <tr><td>구조물</td><td>${meta.src.bim.join(", ")}. Revit 모델을 0.2~0.3 m 격자로 줄임. 가시설(흙막이·버팀보)은 공사 중 임시라 뺌</td></tr>
+    <tr><td>터널 라이닝</td><td>${meta.lining.src}. 선형·계획고를 따라 3 m 간격으로 이어 그리고 바닥·통로를 붙임</td></tr>
+    <tr><td>궤도</td><td>${meta.src.track}. ${meta.sec ? meta.sec.src : ""}</td></tr>
+    <tr><td>높이</td><td>BIM은 가표고(실제 EL + 100 m) → 100 m 내려 궤도·지형(실제 EL)과 맞춤</td></tr>
+    <tr><td>해</td><td>위도 ${fmt(LAT, 3)}°, 경도 ${fmt(LON, 3)}°, 계절 대표일(3/20·6/21·9/23·12/22), 한국 표준시</td></tr>
+  </table>` : `
     <tr><td>지형</td><td>${meta.src.ground}, σ 2.4 m로 잔물결을 고름. 점군이 없는 칸 ${meta.ground.filledPct}%는 둘레 높이를 부드럽게 평균해 채움. 그 가운데 드론 촬영 범위 밖 ${meta.ground.nodataPct ?? 0}%(주로 시점부 양옆)는 흐린 색으로 칠했고 나무가 없음. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m</td></tr>
     <tr><td>도로</td><td>${meta.src.roads || "없음"}. 국도·지방도는 아스팔트색과 차선, 마을길은 콘크리트색, 농로는 흙색으로 칠함</td></tr>
     <tr><td>계획 지형</td><td>${meta.src.plan}. 현재 지형과 1 m 넘게 다른 곳만 깎기·쌓기로 봄. 터널 구간 위 산은 현재 지형 그대로</td></tr>
@@ -717,17 +825,17 @@ function infoHtml() {
     <tr><td>궤도</td><td>${meta.src.track}. 표준횡단면도 단면(콘크리트 도상, 레일 ±753.5 mm, 레일 윗면 F.L + 784 mm)</td></tr>
     <tr><td>높이</td><td>BIM·계획고는 가표고(실제 EL + 100 m) → 모두 100 m 내려 점군 지형(실제 EL)과 맞춤</td></tr>
     <tr><td>해</td><td>위도 ${fmt(LAT, 3)}°, 경도 ${fmt(LON, 3)}°, 계절 대표일(3/20·6/21·9/23·12/22), 한국 표준시</td></tr>
-  </table>
+  </table>`}
   <h3>보기</h3>
   <ul>
-    <li>완공 모습: 끄면 드론 점군 지형만 보입니다.</li>
+    <li>완공 모습: 끄면 ${meta.planSame ? "지형·건물만" : "드론 점군 지형만"} 보입니다.</li>
     <li>지하 보기: 지형을 비춰 터널 라이닝과 열차를 봅니다.</li>
     <li>지형·부재를 누르면 EL·측점·선로 중심에서 떨어진 거리가 나옵니다.</li>
     <li>스페이스바 열차 운행, T 하루 재생, Esc 따라가기 끝.</li>
     <li>옆면 흙색은 깊이에 따라 칠한 표현이며 지층 조사 결과가 아닙니다.</li>
   </ul>
-  <p class="warn">참고용 자료입니다. 설계도서·측량·현장 확인과 대조해 활용하세요. 열차는 고속열차 형태의 단순 모형이며 실제 차량 치수·도색과 다를 수 있습니다.</p>
-  <p style="color:#5f5a52;font-size:11px">자료 만든 날 ${meta.built} · tools/diorama_build.py</p>`;
+  <p class="warn">참고용 자료입니다. 설계도서·측량·현장 확인과 대조해 활용하세요. ${METRO ? meta.veh.name + " 형태" : "고속열차 형태"}의 단순 모형이며 실제 차량 치수·도색과 다를 수 있습니다.</p>
+  <p style="color:#5f5a52;font-size:11px">자료 만든 날 ${meta.built} · ${meta.planSame ? "tools/diorama_build_okj.py" : "tools/diorama_build.py"}</p>`;
 }
 $("info").innerHTML = infoHtml();
 $("b-info").onclick = () => { const o = $("info").style.display === "block"; $("info").style.display = o ? "none" : "block"; $("b-info").classList.toggle("on", !o); };
@@ -758,9 +866,13 @@ function simStops() {
   const out = [];
   for (const z of meta.zones) {
     const iS = z.s0 - meta.sta0; if (iS < 120 || iS > NT - 5) continue;   // 시작 바로 앞 구조물은 정차 없이
+    if (z.kind === "T" && !isPortal(Math.round(iS))) continue;            // 땅속에서 이어지는 터널 구간은 정차 없이
     const L = Math.round(z.s1 - z.s0), form = (z.name.match(/\(([^)]+)\)/) || [])[1], nm = z.name.replace(/\s*\([^)]*\)/, "");
-    const kind = z.kind === "B" ? (form ? `${form}교` : "교량") : "터널";
-    out.push({ z, name: z.name, kind, stopS: iS - 45, L,
+    const sk = /정거장/.test(z.name) ? "정거장" : /환기구/.test(z.name) ? "환기구" : /작업구/.test(z.name) ? "작업구" : "구조물";
+    const kind = z.kind === "B" ? (form ? `${form}교` : "교량") : z.kind === "S" ? (form ? `${form} ${sk}` : sk) : "터널";
+    // 정거장은 승강장 안에 서고(앞머리 = 정거장 끝 − 2 m), 나머지는 45 m 앞에서
+    const stopS = z.kind === "S" && sk === "정거장" ? Math.min(NT - 2, z.s1 - meta.sta0 - 2) : iS - 45;
+    out.push({ z, name: z.name, kind, stopS, L,
       sub: `${staTxt(z.s0)} ~ ${staTxt(z.s1)} · 연장 ${fmt(L, 0)} m ${kind}`,
       text: `${nm}입니다. ${staSay(z.s0)}부터 ${staSay(z.s1)}까지, 연장 ${L}미터 ${kind}입니다.` });
   }
@@ -802,14 +914,14 @@ function simStart() {
   $("sim").classList.add("on"); $("tr-sim").classList.add("on");
   simCam(SIM.cam, true); simUI();
   bgmStart();
-  say(`남부내륙철도 6공구 1, ${staSay(meta.sta0)}부터 ${staSay(meta.sta1)}까지 주행합니다.`);
+  say(`${meta.say || "남부내륙철도 6공구 1"}, ${staSay(meta.sta0)}부터 ${staSay(meta.sta1)}까지 주행합니다.`);
 }
 function simEnd(msg) {
   if (!SIM) return;
-  if (SIM.under) setUnder(SIM.under0);
-  SIM = null; voiceStop(); bgmTo(0, 1.2);
+  if (S.under !== SIM.under0) setUnder(SIM.under0);
+  SIM = null; voiceStop(); bgmTo(0, 1.2); sun.visible = true;
   $("sim").classList.remove("on"); $("tr-sim").classList.remove("on"); $("cab").classList.remove("on"); $("simcap").classList.remove("on");
-  controls.enabled = true; camera.fov = 32; camera.updateProjectionMatrix();
+  controls.enabled = true; camera.fov = 32; camera.near = 1; camera.updateProjectionMatrix();
   $("simhud").textContent = msg || "";
   if (msg) setTimeout(() => { if (!SIM) $("simhud").textContent = ""; }, 4000);
 }
@@ -818,7 +930,7 @@ function simCam(c, jump) {
   for (const b of document.querySelectorAll("#sim [data-cam]")) b.classList.toggle("on", b.dataset.cam === c);
   const cab = c === "cab";
   $("cab").classList.toggle("on", cab); controls.enabled = !cab;
-  camera.fov = cab ? 58 : 32; camera.updateProjectionMatrix();
+  camera.fov = cab ? 58 : 32; camera.near = cab ? 0.25 : 1; camera.updateProjectionMatrix();   // 운전실: 라이닝이 1 m 안에 들어 잘려 보였음
   if (jump) { const q = poseOf(); tween = { t0: performance.now(), d: cab ? 700 : 1300, p0: camera.position.clone(), q0: controls.target.clone(), p1: q.pos, q1: q.tg }; }
 }
 function simPose(dt) {   // 시점별 카메라 자리 (부드럽게 따라감)
@@ -832,8 +944,8 @@ function poseOf() {
   const lat = new THREE.Vector3(-f.z, 0, f.x);
   let pos, tg;
   if (SIM.cam === "cab") {
-    pos = h.clone().addScaledVector(f, -0.6); pos.y += 0.784 + 2.7;
-    tg = trackPt(Math.min(NT - 1, SIM.s + 90)); tg.y += 0.784 + 2.2;
+    pos = h.clone().addScaledVector(f, -0.6); pos.y += RAIL_TOP + 2.7;
+    tg = trackPt(Math.min(NT - 1, SIM.s + 90)); tg.y += RAIL_TOP + 2.2;
     return { pos, tg };
   }
   // 카메라가 산·나무 속에 들어가지 않게: 양옆 중 땅이 낮은 쪽, 땅보다 35 m 이상 위
@@ -843,8 +955,13 @@ function poseOf() {
   const pa = base.clone().addScaledVector(f, back).addScaledVector(lat, side), pb = base.clone().addScaledVector(f, back).addScaledVector(lat, -side);
   if (SIM.side == null) SIM.side = gAt(pb.x, pb.z) < gAt(pa.x, pa.z) ? -1 : 1;   // 한번 정한 쪽은 유지 (흔들림 방지)
   pos = SIM.side > 0 ? pa : pb;
-  pos.y = Math.max(base.y + up, gAt(pos.x, pos.z) + 45);
+  pos.y = SIM.under ? base.y + up : Math.max(base.y + up, gAt(pos.x, pos.z) + 45);
   return { pos, tg };
+}
+// 열차가 땅에 가렸는지: 라이닝 터널 안이거나, 앞머리·꼬리 자리의 계획 지형이 선로보다 8 m 넘게 높음 (개착 정거장 안 등)
+function trainBuried(s) {
+  const deep = k => { k = clamp(Math.round(k), 0, NT - 1); const i = clamp(Math.round((TRK.v[k] + hv) / step), 0, nv - 1), j = clamp(Math.round((TRK.u[k] + half) / step), 0, nu - 1); return hPlan[i * nu + j] - TRK.y[k] > 8; };
+  return (window.__LIN || []).some(([a, b, p0, p1]) => s >= p0 + 15 && s - TRAIN_LEN <= p1 - 15) || (s > 0 && s - TRAIN_LEN < NT && (deep(s) || deep(s - TRAIN_LEN)));
 }
 function nextStop() { return SIM.stops.find(st => !SIM.done.has(st.name) && st.stopS >= SIM.s - 0.5) || null; }
 function simStep(dt, now) {
@@ -864,14 +981,17 @@ function simStep(dt, now) {
     // 정차 중에도 카메라는 열차 뒤 그 자리 (전에는 구조물 시점으로 날아갔다 돌아와 어지러웠음)
   } else r.s = Math.min(NT - 1, r.s + Math.max(r.v, d < Infinity ? 0.4 : 0) * dts);
   S.trainS = r.s;
-  const inT = r.cam !== "cab" && (window.__LIN || []).some(([a, b, p0, p1]) => r.s >= p0 + 15 && r.s - TRAIN_LEN <= p1 - 15);
-  if (inT !== !!r.under) { r.under = inT; setUnder(inT || r.under0); }   // 터널 안: 지형을 비춰 열차가 보이게
+  const inT = r.cam !== "cab" && trainBuried(r.s);
+  r.under = inT;
+  const want = r.cam === "cab" ? false : inT || r.under0;   // 운전실에서는 라이닝이 불투명해야 터널 안이 보임
+  if (S.under !== want) setUnder(want);
+  sun.visible = !(r.cam === "cab" && trainBuried(r.s));   // 운전실로 땅속을 지날 때 햇빛이 얇은 라이닝을 뚫고 새어 들어 띠가 보였음   // 터널 안: 지형을 비춰 열차가 보이게
   if (r.s >= NT - 1.01) { const v = SIM.voice, f = AU.map && AU.map[`${staSay(meta.sta1)}, 구간 끝까지 주행했습니다.`]; simEnd(`${staTxt(meta.sta1)}까지 주행했습니다`); if (v && f) { AU.cur = new Audio(BASE + f); AU.cur.play().catch(() => { }); } }
 }
 function simUI() {
   if (!SIM) return;
   const nx = nextStop(), kmh = SIM.v * 3.6 * S.spd, sta = staTxt(meta.sta0 + SIM.s);
-  $("simhud").innerHTML = `<b>KTX · ${SIM_CAM[SIM.cam]}</b>${fmt(SIM.s / 1000, 2)} / ${fmt((NT - 1) / 1000, 2)} km · ${fmt(kmh, 0)} km/h${S.spd > 1 ? ` (×${S.spd})` : ""}${nx ? ` · 다음 ${nx.name} ${fmt(Math.max(0, nx.stopS - SIM.s), 0)} m` : ""}${SIM.paused ? " · 멈춤" : ""}`;
+  $("simhud").innerHTML = `<b>${VEHS} · ${SIM_CAM[SIM.cam]}</b>${fmt(SIM.s / 1000, 2)} / ${fmt((NT - 1) / 1000, 2)} km · ${fmt(kmh, 0)} km/h${S.spd > 1 ? ` (×${S.spd})` : ""}${nx ? ` · 다음 ${nx.name} ${fmt(Math.max(0, nx.stopS - SIM.s), 0)} m` : ""}${SIM.paused ? " · 멈춤" : ""}`;
   if (SIM.cam === "cab") {
     $("cab-sta").textContent = sta; $("cab-kmh").innerHTML = `${fmt(kmh, 0)}<small>km/h</small>`;
     $("cab-bar").style.width = Math.min(100, kmh / (S.kmh * S.spd) * 100) + "%";
@@ -900,8 +1020,9 @@ function loop(now) {
     if (S.trainS > NT + TRAIN_LEN + 40) S.trainS = -40;
   }
   if (train.visible) placeTrain();
+  carObjs[0].o.visible = !(SIM && SIM.cam === "cab");   // 운전실 시점: 카메라가 맨 앞 칸 안에 있어 앞면이 가림
   if (!SIM) {   // 열차 따라가기 중 터널 안: 시뮬과 같이 지형을 비춰 열차가 보이게, 나오면 원래대로
-    const inT = S.follow && S.plan && (window.__LIN || []).some(([a, b, p0, p1]) => S.trainS >= p0 + 15 && S.trainS - TRAIN_LEN <= p1 - 15);
+    const inT = S.follow && S.plan && trainBuried(S.trainS);
     if (inT !== !!S._fu) { if (inT) S._fu0 = S.under; S._fu = inT; setUnder(inT || !!S._fu0); }
   }
   $("tr-kmh").textContent = SIM ? `${fmt(SIM.v * 3.6 * S.spd, 0)} km/h` : `${S.kmh * S.spd} km/h`;
@@ -919,7 +1040,7 @@ function loop(now) {
     if (d.length() < 50) { camera.position.add(d); controls.target.add(d); }
     else goView(VIEWS[VIEWS.length - 1]);   // 열차가 끝까지 가서 처음으로 돌아오면 카메라도 다시 붙음
   }
-  controls.update();
+  if (!(SIM && SIM.cam === "cab")) controls.update();   // 운전실: 화면 회전 장치의 최대 각(88°)이 수평으로 보는 카메라를 약 3 m 위로 밀어 라이닝 천장에 붙였음
   fitShadow(false);
   TREES.update(camera.position, S, false);
   drawLabels(); drawScale();
@@ -929,6 +1050,7 @@ function loop(now) {
 
 setSeason(S.season);
 setPlan(true);
+if (meta.underDefault) setUnder(true);
 camera.position.set(1900 * ZK, midY + 1750 * ZK, 1650 * ZK); controls.target.set(0, midY, 0);
 goView(VIEWS[0]);
 $("load").remove();
