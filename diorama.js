@@ -1042,7 +1042,42 @@ const vwMesh = await (async () => {
 })();
 
 // ───────────────────────── 도로 (수치지도 또는 OpenStreetMap, tools/diorama_city_okj.py): 아스팔트·차선·중앙선·횡단보도·보도. 교차점 둘레는 차선을 지움
-const ROADS = meta.roads ? await fetch(BASE + "roads.json" + VQ).then(r => r.json()).catch(() => []) : [];
+// © OpenStreetMap contributors, ODbL 1.0. Local EPSG:5187 projection of osm_6-1.json (2026-06-01).
+// Widths match the existing ground preparation. Lane counts and fixtures are illustrative.
+const nambuRoads=SITE==="6-1"&&!meta.roads;
+const carBeams={value:Array.from({length:16},()=>new THREE.Vector4())};
+const beamPower={value:0};
+function roadProfiles(){
+  const data=[["trunk","지리산대로",[[-264,1170.21],[-244.47,1171.22],[-215.07,1174.42],[-185.91,1178.87],[-145.79,1187.48],[-100.64,1199.15],[-11.8,1243.66],[123.86,1309.22],[145.52,1319.6],[178.64,1334.7],[264,1377.85]]],["trunk","지리산대로",[[264,1366.34],[236.59,1353.19],[97.98,1287.02],[-12.56,1234.25],[-61.51,1202.88],[-110.15,1185.43],[-155.47,1174.24],[-188.49,1167.32],[-214.14,1163.8],[-249.02,1160.41],[-264,1159.66]]],["trunk_link","",[[-264,1110.55],[-260.74,1113.96],[-230.42,1145.94],[-164.35,1193.29],[-136.16,1206.06],[-66.06,1232.02],[-21.18,1250.18],[8.05,1265.77],[51.58,1282.16],[100.97,1302.81],[123.86,1309.22]]],["trunk_link","",[[-61.51,1202.88],[-143.83,1168.28],[-180.32,1149.02],[-207.09,1122.41],[-225.87,1095.28],[-253.24,1052.16],[-264,1043.52]]],["unclassified","",[[-264,2170.88],[-254.88,2168.5],[-224.51,2136.03],[-203.46,2110.15]]],["tertiary","",[[-264,2793.11],[-250.07,2790.89],[-195.5,2788.53],[-161.53,2792.38],[-135.48,2802.85],[-66.28,2865.62],[0.34,2902.64],[64.51,2920.73],[218.18,2963.5],[264,2979.6]]],["unclassified","",[[264,-1334.61],[239.24,-1336.3],[214.28,-1339.06],[171.66,-1337.72],[157.87,-1335.11],[147.23,-1328.34],[136.95,-1327.7],[102.83,-1329.92],[83.18,-1328.44],[45.51,-1328.79],[21.47,-1322.73],[-7.97,-1313.41],[-33.72,-1304.41],[-60.96,-1303.37],[-112.46,-1317.19],[-143.95,-1326.57],[-173.62,-1342.28],[-213.47,-1348.22],[-238.96,-1355.73],[-259.04,-1374.39],[-264,-1377.81]]],["service","",[[264,1351.5],[160.23,1301.19]]],["service","",[[155.75,1334.53],[264,1389.46]]],["service","",[[145.52,1319.6],[155.75,1334.53],[180.2,1359.42],[239.89,1387.64],[264,1390.45]]],["service","",[[264,1339.95],[205.03,1309.76],[160.23,1301.19],[132.24,1290.94],[97.98,1287.02]]],["track","",[[264,130.49],[196.9,167.81],[181.9,173.87],[168.51,178.91],[149.11,182.58],[145.43,191.5]]],["track","",[[-50.57,-3402],[-72.89,-3384.71],[-95.61,-3364.56],[-104.36,-3361.76],[-134.37,-3359.1],[-144.14,-3354.61],[-152.97,-3351.23],[-159.72,-3351.84],[-165.37,-3355.68],[-182.28,-3361.9],[-200.98,-3368.55],[-225.99,-3382.5],[-264,-3392.35]]],["track","",[[43.65,-3344.54],[82.84,-3361.79],[90.42,-3370.77],[89.76,-3402]]],["track","",[[264,-2500.92],[255.77,-2499.36],[240.82,-2492.04],[210.72,-2490.25],[177.17,-2479.97],[142.58,-2475.1],[59.82,-2462.78],[42.75,-2460.66],[11.03,-2449.6],[-13.42,-2447.77],[-40.59,-2445.43],[-60.45,-2446.15],[-137.67,-2464.06],[-175.51,-2488.31],[-183.65,-2498.55],[-193.96,-2499.4]]]];
+  return data.map(([kind,name,points],id)=>{
+    const [w,k,ln,ow]=({trunk:[9,1,2,1],trunk_link:[6,3,1,1],tertiary:[6.5,4,2,0],unclassified:[5,5,1,0],residential:[4.5,6,1,0],service:[3.5,6,1,0],track:[3,7,1,0]})[kind];
+    const p=[],curve=new THREE.CurvePath();
+    for(let i=1;i<points.length;i++)curve.add(new THREE.LineCurve(new THREE.Vector2(...points[i-1]),new THREE.Vector2(...points[i])));
+    const sample=t=>curve.getPoint(clamp(t,0,.99999999));
+    const len=curve.getLength(),n=Math.ceil(len/1.35);
+    for(let i=0;i<=n;i++){
+      const s=len*i/n,d=Math.min(s,len-s,kind==="trunk_link"?5:8);
+      const a=sample((s-d)/len),b=sample((s+d)/len),q=sample(i/n);
+      const u=(a.x+2*q.x+b.x)*.25,v=(a.y+2*q.y+b.y)*.25;
+      const jd=id===2?len-s:id===3?s:100;
+      p.push(u,v,hBil(u,v),jd);
+    }
+    return {p,w,k,ln,ow,sw:0,nm:name||({trunk_link:"연결로",tertiary:"지방도로",track:"농로",service:"진입로"}[kind]||"마을길")};
+  });
+}
+function demoTraffic(){
+  const colors=[[228,232,236],[46,54,66],[174,181,184],[38,65,94],[143,44,34],[225,224,211]];
+  const out=[];
+  for(let i=0;i<2;i++){
+    const p=ROADS[i].p;
+    for(let j=0;j<8;j++){
+      const at=4*Math.floor((p.length/4-2)*((j+.24+i*.35)/8)),a=Math.atan2(p[at+5]-p[at+1],p[at+4]-p[at]),l=j%3===0?-1.95:1.95;
+      out.push([p[at]-Math.sin(a)*l,p[at+1]+Math.cos(a)*l,p[at+2],a,j===2?8.2:j===5?10:4.65,1.85,...colors[(j+i*3)%colors.length]]);
+    }
+  }
+  return out;
+}
+const ROADS = nambuRoads ? roadProfiles() : meta.roads ? await fetch(BASE + "roads.json" + VQ).then(r => r.json()).catch(() => []) : [];
 
 const roadMesh = (() => {
   if (!ROADS.length) return null;
@@ -1069,7 +1104,11 @@ const roadMesh = (() => {
       }
     };
     const hw = r.w / 2;
-    strip(-hw, hw, off0, off0, 0);
+    if(nambuRoads){
+      const divs=Math.ceil(r.w);
+      for(let j=0;j<divs;j++) strip(-hw+r.w*j/divs,-hw+r.w*(j+1)/divs,off0,off0,0);
+      strip(-hw-.24,-hw,-.09,off0,2);strip(hw,hw+.24,off0,-.09,2);
+    }else strip(-hw, hw, off0, off0, 0);
     if (r.sw > 0) for (const sg of [-1, 1]) {
       const li = sg * hw, lo = sg * (hw + r.sw);
       strip(Math.min(lo, li), Math.max(lo, li), off0 + CURB, off0 + CURB, 1);   // 보도 (차도보다 15 cm 높음). 왼쪽→오른쪽 순서라야 앞면
@@ -1130,6 +1169,41 @@ const roadMesh = (() => {
   };
   // 도로 노면 사진 (브이월드 3D 지도처럼 항공사진, tools/diorama_roadphoto_okj.py): 길이 방향 몇 장으로 나눈 사진을
   // 삼각형 가운데가 들어가는 장마다 재질을 따로 둠. 사진이 없으면 위에서 그린 차선 그대로
+  if(nambuRoads){
+    const baseCompile=mat.onBeforeCompile;
+    mat.onBeforeCompile=sh=>{
+      baseCompile(sh);
+      sh.uniforms.carBeams=carBeams; sh.uniforms.beamPower=beamPower;
+      sh.vertexShader="varying vec2 laneXZ;\n"+sh.vertexShader.replace("vR = aR;", "laneXZ = position.xz; vR = aR;");
+      sh.uniforms.roadTex=landscapeSky.grain;
+      sh.fragmentShader="varying vec2 laneXZ;uniform vec4 carBeams[16];uniform float beamPower;uniform sampler2D roadTex;\n"+sh.fragmentShader
+       .replace("#include <emissivemap_fragment>",`#include <emissivemap_fragment>
+        if(beamPower>.001&&vQ.w<2.){
+          float power=0.;
+          for(int i=0;i<16;i++){
+            vec4 car=carBeams[i];
+            vec2 toPoint=laneXZ-car.xy;
+            float along=dot(toPoint,car.zw);
+            float across=abs(dot(toPoint,vec2(-car.w,car.z)));
+            float edge=1.1+clamp(along,0.,40.)*.125;
+            power+=smoothstep(.0,3.,along)*(1.-smoothstep(5.,37.,along))*(1.-smoothstep(.1,edge,across));
+          }
+          totalEmissiveRadiance+=beamPower*power*diffuseColor.rgb*vec3(1.06,1.01,.89);
+        }`)
+       .replace("if (k < 5.5 && w >= 5.0)", "if (false)")
+       .replace("c = mix(c, vec3(0.86, 0.86, 0.84)", `float aggregate=texture2D(roadTex,vec2(lat,s)*.083).r;
+        float fleck=texture2D(roadTex,vec2(lat,s)*.009).r;
+        float rut=abs(mod(lat+w*.5-.5,lw)-.5*lw);
+        float worn=1.-smoothstep(.14,.43,abs(rut-.83));
+        c=(k<4.5?vec3(.103,.113,.122):vec3(.30,.284,.25))*(.79+.33*aggregate+.18*fleck-.10*worn);
+        if(k<2. && lat>0. && al>1.){yellow+=white;white=0.;}
+        if(k<2. && al<1.)white=band(al,-1.,.075,fl)*dash;
+        if(k>2.5 && k<3.5) white*=smoothstep(8.,34.,jd);
+        c = mix(c, vec3(0.86, 0.86, 0.84)`)
+       .replace("c = vec3(0.74, 0.73, 0.7);","c=vec3(.19,.174,.14);");
+    };
+    mat.customProgramCacheKey=()=>"road61";
+  }
   let mats = mat, frO = fr;
   const RI = new URLSearchParams(location.search).get("rp") === "0" ? null : meta.roadimg;   // ?rp=0 이면 사진 없이 그린 도로
   if (RI && RI.tiles && RI.tiles.length) {
@@ -1174,6 +1248,41 @@ const roadMesh = (() => {
   return m;
 })();
 
+// Layer-owned roadside fittings. Leave merge zones open.
+if(nambuRoads && roadMesh){
+  const rails=[],posts=[],markers=[];
+  const up=new THREE.Vector3(0,1,0);
+  function beam(arr,a,b,w,h){
+    const dir=b.clone().sub(a),len=dir.length();
+    if(len<.001)return;
+    const m=new THREE.Matrix4().lookAt(a,b,up);
+    m.scale(new THREE.Vector3(w,h,len+.025)).setPosition(a.clone().lerp(b,.5));arr.push(m);
+  }
+  for(const [ri,r] of ROADS.slice(0,2).entries()){
+    const p=r.p;
+    for(const side of [-1,1]){
+      let prev=null;
+      for(let i=0;i<p.length-4;i+=4){
+        const a=Math.atan2(p[i+5]-p[i+1],p[i+4]-p[i]),x=p[i]-Math.sin(a)*side*4.26,z=p[i+1]+Math.cos(a)*side*4.26;
+        if(side===1 && (ri===0?x>52&&x<157:x< -28&&x> -175)){prev=null;continue;}
+        const y=Math.max(hBil(x,z),p[i+2]-.5)+.33;
+        const v=new THREE.Vector3(x,y+.65,z);
+        if(prev){
+          beam(rails,prev,v,.115,.24);
+          beam(rails,prev.clone().addScaledVector(up,.105),v.clone().addScaledVector(up,.105),.16,.045);
+        }
+        if(i%12===0)posts.push(new THREE.Matrix4().makeScale(.13,.87,.13).setPosition(x,y+.29,z));
+        if(i%60===0)markers.push(new THREE.Matrix4().makeScale(.14,.16,.14).setPosition(x,y+.86,z));
+        prev=v;
+      }
+    }
+  }
+  for(const [arr,col,metal] of [[rails,0x9fa9ae,.46],[posts,0x656b70,.31],[markers,0xf7b735,0]]){
+    const mat=new THREE.MeshStandardMaterial({color:col,metalness:metal,roughness:.54,emissive:metal?0:0x824309});
+    const mesh=new THREE.InstancedMesh(new THREE.BoxGeometry(),mat,arr.length);
+    arr.forEach((m,i)=>mesh.setMatrixAt(i,m));mesh.castShadow=mesh.receiveShadow=true;roadMesh.add(mesh);
+  }
+}
 // ───────────────────────── 토지 이용 (tools/diorama_landuse_okj.py): 비닐하우스·담장·논두렁
 //   비닐하우스: 정사영상 흰 줄무늬에서 찾은 동 [u, v, 길이 방향 각, 길이, 폭]. 옆 1.2 m + 반원 지붕, 반투명 비닐, 1 m 간격 활대
 //   담장: 수치지도 담장 선에 높이 1.5 m · 두께 0.2 m. 논두렁: 논 둘레에 폭 0.8 m · 높이 0.3 m
@@ -1249,8 +1358,8 @@ const LAND = await (async () => {
 //   주행: 길이 120 m 넘는 폭 6 m 이상 도로의 차로 위 차는 그 차로를 따라 달림 (도로 등급별 속도, 같은 차로는 같은 속도라 겹치지 않음)
 //         가장자리(연석 0.8 m 안)·골목 차는 주차로 보고 세워 둠. 도로 끝에 닿으면 작아지며 사라졌다가 시작점에서 다시 나옴
 const CARS3D = await (async () => {
-  if (!meta.cars || !ROADS.length) return null;
-  const C = await fetch(BASE + "cars.json" + VQ).then(r => r.json()).catch(() => null); if (!C || !C.length) return null;
+  if ((!meta.cars&&!nambuRoads) || !ROADS.length) return null;
+  const C = nambuRoads ? demoTraffic() : await fetch(BASE + "cars.json" + VQ).then(r => r.json()).catch(() => null); if (!C || !C.length) return null;
   // ── 형상
   const extr = (pts, depth, bev, sm) => {
     for (let k = 0; k < (sm || 0); k++) { const R = []; for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; R.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]); } pts = R; }   // 모서리 둥글게
@@ -2118,9 +2227,10 @@ if(SITE==="6-1" && !METRO){
 }
 if(SITE==="6-1" && NT>4800) {
   const river=trackPt(4790);
+  if(nambuRoads) VIEWS.splice(1,0,{t:"도로 상세",landscape:true,tg:[-46,hBil(-46,1226)+1,1226],off:[-49,8,-16]});
   VIEWS.splice(1,0,{t:"하천 경관",landscape:true,tg:[river.x,river.y-6,river.z],off:[-86,11,-92]});
-  VIEWS.splice(2,0,{t:"산지 조망",landscape:true,tg:[river.x,river.y+24,river.z],off:[-163,113,-367]});
-  VIEWS.splice(2,0,{t:"숲길",landscape:true,tg:[-26,51,-1310],off:[-29,8,-91]});
+  VIEWS.splice(3,0,{t:"산지 조망",landscape:true,tg:[river.x,river.y+24,river.z],off:[-163,113,-367]});
+  VIEWS.splice(3,0,{t:"숲길",landscape:true,tg:[-26,51,-1310],off:[-29,8,-91]});
 }
 VIEWS.push({ t: "위에서", tg: [0, midY, 0], off: [-40, 2700, 0] });
 VIEWS.push({ t: "열차 따라가기", follow: true });
@@ -2166,7 +2276,7 @@ function setUnder(on) {
   wallMat.transparent = on; wallMat.opacity = on ? 0.35 : 1; wallMat.depthWrite = !on; wallMat.needsUpdate = true;
   // 지하 보기 중에는 나무를 숨기고 라이닝을 밝은 색으로 (나무가 지형 위를 덮어 라이닝이 안 보였음)
   for (const m of TREES.meshes) m.visible = S.tree && !on;
-  if (roadMesh) roadMesh.visible = !on;
+  if (roadMesh) roadMesh.visible = !on && !(nambuRoads&&S.orig);
   if (vwMesh) for (const mm of vwMesh.material) { mm.transparent = on; mm.opacity = on ? 0.22 : 1; mm.depthWrite = !on; mm.needsUpdate = true; }
   if (bldgMesh) { const bm = bldgMesh.material; bm.transparent = on; bm.opacity = on ? 0.22 : 1; bm.depthWrite = !on; bm.needsUpdate = true; }
   for (const m of structMeshes) if (m.userData.kind === "터널") { m.material.emissive.copy(on ? srgb(0.35, 0.30, 0.18) : srgb(0, 0, 0)); m.renderOrder = on ? 2 : 0;
@@ -2183,10 +2293,10 @@ if (CARS3D && $("t-car")) {
   S.car = true; $("t-car").hidden = false;
   $("t-car").onclick = () => { S.car = !S.car; $("t-car").classList.toggle("on", S.car); CARS3D.grp.visible = S.car && !S.orig; };
 }
-if (LAND || CARS3D) {
+if (LAND || (CARS3D && !nambuRoads)) {
   $("t-orig").hidden = false;
   $("t-orig").onclick = () => {
-    S.orig = !S.orig; $("t-orig").classList.toggle("on", S.orig);
+    S.orig = !S.orig; if(nambuRoads) roadMesh.visible=!S.orig&&!S.under; $("t-orig").classList.toggle("on", S.orig);
     if (LAND) LAND.grp.visible = !S.orig;
     if (CARS3D) CARS3D.grp.visible = S.car !== false && !S.orig;
     if (roadMesh && Array.isArray(roadMesh.material)) for (const mm of roadMesh.material) mm.userData.swap && mm.userData.swap(S.orig);
@@ -2582,7 +2692,7 @@ function infoHtml() {
     <tr><td>해</td><td>위도 ${fmt(LAT, 3)}°, 경도 ${fmt(LON, 3)}°, 계절 대표일(3/20·6/21·9/23·12/22), 한국 표준시</td></tr>
   </table>` : `
     <tr><td>지형</td><td>${meta.tool ? `${meta.src.ground}. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m` : `${meta.src.ground}, σ 2.4 m로 잔물결을 고름. 점군이 없는 칸 ${meta.ground.filledPct}%는 둘레 높이를 부드럽게 평균해 채움. 그 가운데 드론 촬영 범위 밖 ${meta.ground.nodataPct ?? 0}%(주로 시점부 양옆)는 흐린 색으로 칠했고 나무가 없음. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m`}</td></tr>
-    <tr><td>도로</td><td>${meta.src.roads || "없음"}. 국도·지방도는 아스팔트색과 차선, 마을길은 콘크리트색, 농로는 흙색으로 칠함</td></tr>
+    <tr><td>도로</td><td>${meta.src.roads || "없음"}. 국도·지방도는 아스팔트색과 차선, 마을길은 콘크리트색, 농로는 흙색으로 칠함. ${nambuRoads?"차로 수와 폭은 추정값입니다. 방호울타리 위치와 차량 16대는 시각화용이며 실제 교통량이나 시설물 조사 결과가 아닙니다. © OpenStreetMap contributors · ODbL 1.0":""}</td></tr>
     <tr><td>계획 지형</td><td>${meta.src.plan}. 현재 지형과 ${meta.tool ? "0.5" : "1"} m 넘게 다른 곳만 깎기·쌓기로 봄. 터널 구간 위 산은 현재 지형 그대로</td></tr>
     <tr><td>영상</td><td>${meta.src.ortho}. 계절 색은 영상에 색을 입힌 것</td></tr>
     ${meta.landuse ? `<tr><td>논·밭·하우스</td><td>논 ${fmt(meta.landuse.paddy, 0)}필지 · 밭 ${fmt(meta.landuse.field, 0)}필지 (계절마다 색 바꿈), 논두렁 ${fmt(meta.landuse.leveeKm, 1)} km, 담장 ${fmt(meta.landuse.wallKm, 1)} km, 비닐하우스 ${fmt(meta.landuse.gh, 0)}동 (${fmt(meta.landuse.ghM2, 0)} m²). ${meta.landuse.src}. 어두운 색 하우스 일부는 못 찾음</td></tr>` : ""}
@@ -2599,7 +2709,7 @@ function infoHtml() {
   <h3>보기</h3>
   <ul>
     <li>완공 모습: 끄면 ${meta.planSame ? "지형·건물만" : meta.tool ? "공사 전 지형만" : "드론 점군 지형만"} 보입니다.</li>
-    <li>지하 보기: 지형을 비춰 터널 라이닝과 열차를 봅니다.</li>${LAND || CARS3D ? `
+    <li>지하 보기: 지형을 비춰 터널 라이닝과 열차를 봅니다.</li>${LAND || (CARS3D && !nambuRoads) ? `
     <li>원지형 보기: 이전 버전 화면. 지도 사진 그대로 보고(노면 사진 속 차 포함), 3D 차·비닐하우스·담장·논두렁·논밭 계절 색을 끕니다.</li>` : ""}
     <li>지형·부재를 누르면 EL·측점·선로 중심에서 떨어진 거리가 나옵니다.</li>
     <li>스페이스바 열차 운행, T 하루 재생, Esc 따라가기 끝.</li>
@@ -2807,7 +2917,15 @@ function loop(now) {
     if (S.trainS > NT + TRAIN_LEN + 40) S.trainS = -40;
   }
   if (train.visible) placeTrain();
+  if(nambuRoads && CARS3D) CARS3D.grp.visible=roadMesh.visible&&S.car!==false&&!S.orig;
   if (CARS3D) CARS3D.tick(dt * (SIM ? S.spd : 1));
+  if(nambuRoads&&CARS3D){
+    beamPower.value=CARS3D.grp.visible?BU.uNight.value:0;
+    if(beamPower.value>0) CARS3D.cars.forEach((c,i)=>{
+      const forward=c.ln*.5;
+      carBeams.value[i].set(c.x+c.hx*forward,c.z+c.hz*forward,c.hx,c.hz);
+    });
+  }
   carObjs[0].o.visible = !(SIM && SIM.cam === "cab");   // 운전실 시점: 카메라가 맨 앞 칸 안에 있어 앞면이 가림
   if (!SIM) {   // 열차 따라가기 중 터널 안: 시뮬과 같이 지형을 비춰 열차가 보이게, 나오면 원래대로
     const inT = S.follow && S.plan && trainBuried(S.trainS);
