@@ -2,6 +2,7 @@
  * 자료: tools/diorama_build.py 가 만든 public/diorama/<현장>/ (meta.json, terrain.f32, plan.f32, ortho.jpg, trees.f32, struct.bin)
  * 좌표: x = 선로 가로 방향(대략 동쪽), y = 높이(EL − Y0), z = 선로 진행 방향(시점 → 종점, 대략 남쪽). 단위 m
  * 화면에 보이는 글은 한글, 숫자에는 단위 */
+import { RoundedBoxGeometry } from "./vendor/RoundedBoxGeometry.js";
 import * as THREE from "three";
 import { OrbitControls } from "./vendor/OrbitControls.js";
 import { makeTrees } from "./trees.js";
@@ -389,6 +390,38 @@ const water = await (async () => {
 })();
 
 // ───────────────────────── 구조물 (BIM)
+// Local-space concrete grain with mipmaps. BIM vertices and picking stay unchanged.
+const castSurface = (() => {
+  const n = 256, pixels = new Uint8Array(n*n*4);
+  let seed = 916;
+  const rnd = () => ((seed = Math.imul(seed,1664525)+1013904223 >>> 0) / 4294967296);
+  for (let i=0; i<n*n; i++) {
+    const shade = 155 + 60*rnd() - (rnd()<0.018 ? 94 : 0);
+    pixels.set([shade,shade,shade,255],4*i);
+  }
+  const tex = new THREE.DataTexture(pixels,n,n);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return mat => {
+    mat.onBeforeCompile = shader => {
+      shader.uniforms.rcNoise = {value:tex};
+      shader.vertexShader = "varying vec3 rcPos;\n" + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\n rcPos = position;");
+      shader.fragmentShader = "varying vec3 rcPos; uniform sampler2D rcNoise;\n" + shader.fragmentShader.replace("#include <color_fragment>", `#include <color_fragment>
+        vec3 rcN = abs(cross(dFdx(rcPos),dFdy(rcPos)));
+        rcN /= max(dot(rcN,vec3(1.)),1.e-10);
+        vec3 rcP = rcPos * 0.47;
+        float rcGrain = dot(rcN,vec3(texture2D(rcNoise,rcP.yz).r,texture2D(rcNoise,rcP.xz).r,texture2D(rcNoise,rcP.xy).r));
+        float rcWash = texture2D(rcNoise,vec2(rcPos.x+rcPos.z,rcPos.y*.12)*.034).r;
+        diffuseColor.rgb *= vec3(.955,.97,.985) * (.99 + (rcGrain-.72)*.67 + (rcWash-.72)*.39);
+      `);
+    };
+    return mat;
+  };
+})();
+let updateFittings=()=>{};
 const SV = meta.parts.reduce((a, p) => a + p.nv, 0);
 const sPos = new Float32Array(structBuf, 0, SV * 3), sIdx = new Uint32Array(structBuf, SV * 12);
 const structMeshes = [];
@@ -402,6 +435,7 @@ for (const p of meta.parts) {
     color: srgb(...p.color), roughness: p.cls === "rail" ? 0.5 : 0.85, metalness: p.cls === "rail" ? 0.4 : 0,
     flatShading: true, side: THREE.DoubleSide,
   }));
+  if (p.cls !== "rail") castSurface(m.material);
   m.castShadow = p.kind !== "터널"; m.receiveShadow = true;
   m.userData = { name: p.name, kind: p.kind };
   scene.add(m); structMeshes.push(m);
@@ -464,7 +498,7 @@ const HW = i => meta.double ? meta.hw[clamp(Math.round(i), 0, NT - 1)] : 0;   //
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
     const s = meta.sta0 + (i + j) / 2, zs = meta.zones.filter(z => z.kind === "T" && z.s1 > meta.sta0 + i && z.s0 < meta.sta0 + j), z = zs.length === 1 ? zs[0] : zs.length ? { name: "본선 터널" } : null;
-    const m = new THREE.Mesh(g, linMat.clone()); m.receiveShadow = true;
+    const m = new THREE.Mesh(g, castSurface(linMat.clone())); m.receiveShadow = true;
     m.userData = { name: `${z ? z.name : "터널"} 라이닝`, kind: "터널" };
     scene.add(m); structMeshes.push(m);
     i = j + 1;
@@ -497,7 +531,7 @@ const HW = i => meta.double ? meta.hw[clamp(Math.round(i), 0, NT - 1)] : 0;   //
   }
   if (ri.length) {
     const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(rp, 3)); g.setIndex(ri); g.computeVertexNormals();
-    const m = new THREE.Mesh(g, linMat.clone()); m.userData = { name: "터널 라이닝 (갱구부 연결)", kind: "터널" }; scene.add(m); structMeshes.push(m);
+    const m = new THREE.Mesh(g, castSurface(linMat.clone())); m.userData = { name: "터널 라이닝 (갱구부 연결)", kind: "터널" }; scene.add(m); structMeshes.push(m);
   }
 }
 
@@ -575,7 +609,8 @@ function sweep(profile, mm, kinds, closed = true, every = 4, dx = 0, dz = 0) {
 const trackGrp = new THREE.Group(); scene.add(trackGrp);
 {
   const conc = new THREE.MeshStandardMaterial({ color: srgb(0.78, 0.77, 0.74), roughness: 0.9, side: THREE.DoubleSide, flatShading: true });
-  const steel = new THREE.MeshStandardMaterial({ color: srgb(0.42, 0.40, 0.38), roughness: 0.35, metalness: 0.8, side: THREE.DoubleSide });
+  castSurface(conc);
+  const steel = new THREE.MeshStandardMaterial({ color: srgb(0.57, 0.59, 0.61), roughness: 0.28, metalness: 0.48, side: THREE.DoubleSide });
   const add = (g, m) => { const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; trackGrp.add(o); };
   // 복선: 선로마다 (진행 방향 오른쪽 +, 왼쪽 −) 반간격 HW(점마다) 만큼 옆으로. 단선은 가운데 하나
   const TS = meta.double ? [-1, 1] : [0];
@@ -610,6 +645,34 @@ const trackGrp = new THREE.Group(); scene.add(trackGrp);
   }
   im.count = c; im.castShadow = true; im.receiveShadow = true;
   trackGrp.add(im);
+  // Reuse a small near-camera pool rather than duplicating fittings along the route.
+  const span=145, cap=(span*2+1)*2*TS.length;
+  const pads=new THREE.InstancedMesh(new THREE.BoxGeometry(.32,.022,.215),new THREE.MeshStandardMaterial({color:0x343940}),cap);
+  const bolts=new THREE.InstancedMesh(new THREE.CylinderGeometry(.032,.035,.061,6),new THREE.MeshStandardMaterial({color:0x858a8b,metalness:.28}),cap*2);
+  for(const pool of [pads,bolts]) {pool.frustumCulled=false; pool.receiveShadow=true; pool.count=0; trackGrp.add(pool);}
+  const center=new THREE.Vector3(), base=new THREE.Matrix4(), tmp=new THREE.Matrix4();
+  let previous=-999;
+  updateFittings=()=>{
+    if(!trackGrp.visible) return;
+    let low=0,high=NT-1;
+    while(high-low>1){const mid=(low+high)>>1;if(TRK.v[mid]<camera.position.z)low=mid;else high=mid;}
+    center.set(TRK.u[low],TRK.y[low],TRK.v[low]);
+    if(center.distanceToSquared(camera.position)>180*180){pads.count=bolts.count=0;previous=-999;return;}
+    const near=Math.round(low*1000/sl.pitch);
+    if(Math.abs(previous-near)<22) return;
+    previous=near;
+    let j=0;
+    for(let k=Math.max(0,near-span)*2*TS.length;k<Math.min(n,near+span+1)*2*TS.length;k++){
+      im.getMatrixAt(k,base);
+      const dy=(sl.z1-sl.z0)/2000;
+      pads.setMatrixAt(j,tmp.makeTranslation(0,dy+.011,0).premultiply(base));
+      for(let b=0;b<2;b++) bolts.setMatrixAt(2*j+b,tmp.makeTranslation((b?1:-1)*.119,dy+.044,0).premultiply(base));
+      j++;
+    }
+    pads.count=j; bolts.count=2*j;
+    pads.instanceMatrix.needsUpdate=bolts.instanceMatrix.needsUpdate=true;
+  };
+
 }
 
 // ───────────────────────── 상자 옆면 (지형 높이 → 바닥). 터널이 옆면을 지나면 구멍
@@ -1371,7 +1434,7 @@ const chaikin = (Q, n) => { for (let k = 0; k < n; k++) { const R = []; for (let
 const PROF = chaikin(PROF0, 2), NOSE = 11;
 const secAt = (x, t) => { const ws = Math.max(0.04, Math.sqrt(Math.max(0, 1 - Math.pow(t, 2.6))) * (1 - 0.35 * t)), hs = 1 - 0.82 * Math.pow(t, 1.35); return PROF.map(([y, z]) => [x, y * ws, 0.62 + (z - 0.62) * hs]); };
 function carGeoms(Lc, noseF, noseB) {
-  const body = [], win = [], blue = [], dark = [];
+  const body = [], win = [], blue = [], dark = [], lights=[];
   const q = (A, a, b, c, d) => A.push(a, b, c, a, c, d);
   const h = Lc / 2, xs = [];
   const NT2 = Array.from({ length: 19 }, (_, i) => 1 - Math.pow(1 - i / 18, 1.6));
@@ -1382,27 +1445,34 @@ function carGeoms(Lc, noseF, noseB) {
   const pane = (A, x0, x1, z0, z1) => { for (const sg of [1, -1]) { const y = sg * 1.515; q(A, [x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]); } };
   const wx0 = noseB ? -h + NOSE + 0.8 : -h + 2.4, wx1 = noseF ? h - NOSE - 0.6 : h - 2.4;
   for (let x = wx0; x + 1.05 <= wx1; x += 1.45) pane(win, x, x + 1.05, 2.62, 3.22);
-  pane(blue, noseB ? -h + NOSE * 0.6 : -h + 0.1, noseF ? h - NOSE * 0.6 : h - 0.1, 1.25, 1.6);
-  // 앞창: 코 윗면 쪽 어두운 면
-  for (const [isF, on] of [[1, noseF], [-1, noseB]]) if (on) {
-    const xa = isF * (h - NOSE * 0.42), xb = isF * (h - NOSE * 0.12), ta = 1 - (h - Math.abs(xa)) / NOSE, tb = 1 - (h - Math.abs(xb)) / NOSE;
-    const A = secAt(xa, ta), B = secAt(xb, tb);
-    for (let i = 0; i < PROF.length; i++) { const j = (i + 1) % PROF.length; if (A[i][2] > 2.9 && A[j][2] > 2.9) q(dark, A[i].map((v, k) => k === 2 ? v + 0.01 : v), B[i].map((v, k) => k === 2 ? v + 0.01 : v), B[j].map((v, k) => k === 2 ? v + 0.01 : v), A[j].map((v, k) => k === 2 ? v + 0.01 : v)); }
+  // Follow the tapered shell instead of leaving a flat stripe floating beside the nose.
+  for(let k=0;k<secs.length-1;k++){
+    const A=secs[k], B=secs[k+1];
+    for(let i=0;i<PROF.length;i++){
+      const j=(i+1)%PROF.length;
+      const [y,z]=PROF[i], t=(xs[k][1]+xs[k+1][1])*.5;
+      const band=z>=1.26 && z<1.62 && t<.94;
+      const cab=t>.19 && t<.53 && z>3.45 && Math.abs(y)>.075;
+      const light=t>.78 && t<.90 && z>2.95 && z<3.57;
+      const rim=t>.73 && t<.925 && z>2.73 && z<3.68;
+      const sill=z>3.5 && z<3.61 && t<.18;
+      if(!band&&!cab&&!rim&&!sill) continue;
+      const lift=([x,u,v])=>[x,u*1.008,v+((cab || rim) ? .018 : 0)];
+      q(light?lights:cab||rim?dark:blue,lift(A[i]),lift(B[i]),lift(B[j]),lift(A[j]));
+    }
   }
-  // 대차
-  for (const xb of [-h + 3, h - 3]) for (const [x0, x1, y0, y1, z0, z1] of [[xb - 1.5, xb + 1.5, -1.2, 1.2, 0.15, 0.7]]) {
-    const v = (x, y, z) => [x, y, z];
-    q(dark, v(x0, y0, z1), v(x1, y0, z1), v(x1, y0, z0), v(x0, y0, z0)); q(dark, v(x0, y1, z0), v(x1, y1, z0), v(x1, y1, z1), v(x0, y1, z1));
-    q(dark, v(x0, y0, z0), v(x1, y0, z0), v(x1, y1, z0), v(x0, y1, z0)); q(dark, v(x0, y0, z0), v(x0, y1, z0), v(x0, y1, z1), v(x0, y0, z1)); q(dark, v(x1, y1, z0), v(x1, y0, z0), v(x1, y0, z1), v(x1, y1, z1));
+  for(const sign of [-1,1]){
+    const end=sign===1?secs.at(-1):secs[0];
+    for(let i=0;i<end.length;i++) body.push(end[i],end[(i+1)%end.length],[sign*h,0,end[0][2]+.2]);
   }
   const mk = A => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(A.flat()), 3)); g.computeVertexNormals(); return g; };
-  return { body: mk(body), win: mk(win), blue: mk(blue), dark: mk(dark) };
+  return { headlight:mk(lights), body: mk(body), win: mk(win), blue: mk(blue), dark: mk(dark) };
 }
 const clip = [new THREE.Plane(new THREE.Vector3(0, 0, 1), hv), new THREE.Plane(new THREE.Vector3(0, 0, -1), hv)];
 const TMAT = {
-  body: new THREE.MeshStandardMaterial({ color: srgb(0.93, 0.93, 0.92), roughness: 0.35, metalness: 0.1, clippingPlanes: clip, side: THREE.DoubleSide }),
-  win: new THREE.MeshStandardMaterial({ color: srgb(0.10, 0.13, 0.17), roughness: 0.2, emissive: srgb(1, 0.85, 0.6), emissiveIntensity: 0, clippingPlanes: clip, side: THREE.DoubleSide }),
-  blue: new THREE.MeshStandardMaterial({ color: srgb(0.10, 0.30, 0.62), roughness: 0.4, clippingPlanes: clip, side: THREE.DoubleSide }),
+  body: new THREE.MeshStandardMaterial({ color: srgb(0.94, 0.96, 0.98), roughness: 0.35, metalness: 0.1, clippingPlanes: clip, side: THREE.DoubleSide }),
+  win: new THREE.MeshStandardMaterial({ color: srgb(0.13, 0.24, 0.32), roughness: 0.2, emissive: srgb(1, 0.85, 0.6), emissiveIntensity: 0, clippingPlanes: clip, side: THREE.DoubleSide }),
+  blue: new THREE.MeshStandardMaterial({ color: srgb(0.035, 0.28, 0.57), roughness: 0.4, clippingPlanes: clip, side: THREE.DoubleSide }),
   dark: new THREE.MeshStandardMaterial({ color: srgb(0.12, 0.12, 0.13), roughness: 0.5, clippingPlanes: clip, side: THREE.DoubleSide }),
 };
 // 전동차 (7호선 형태 단순 모형): 상자 모양 스테인리스 차체, 한쪽 문 4개, 올리브 띠, 앞면 큰 창. 차량 19.5 m
@@ -1438,9 +1508,92 @@ if (METRO) { TMAT.body.color.copy(srgb(0.84, 0.86, 0.88)); TMAT.body.metalness =
 const CARS = METRO ? Array(meta.veh.def.cars || 8).fill(19.5) : [22, 18.7, 18.7, 18.7, 18.7, 18.7, 18.7, 22], GAP = METRO ? 0.6 : 0.9;
 const TRAIN_LEN = CARS.reduce((a, b) => a + b, 0) + GAP * (CARS.length - 1);
 const train = new THREE.Group(); scene.add(train);
+// Car-local axes: longitudinal, lateral, height above rail. Batch by finish.
+function detailExpress(car, length, index) {
+  const h=length/2, front=index===0, rear=index===CARS.length-1;
+  const lo=rear ? .2 : -h+.2, hi=front ? -.2 : h-.2;
+  const groups = new Map();
+  function part(mat, geo, x,y,z) {
+    if (!groups.has(mat)) groups.set(mat,[]);
+    groups.get(mat).push([geo,x,y,z]);
+  }
+  function box(mat,x,y,z,l,w,d,r=0) {
+    part(mat,r ? new RoundedBoxGeometry(l,w,d,1,r) : new THREE.BoxGeometry(l,w,d),x,y,z);
+  }
+  const {trim,rubber,glass} = fittings;
+  // Running gear: wheel treads touch the running surface.
+  for(const pivot of [-h+3,h-3]) for(const dx of [-1.04,1.04]) for(const side of [-1,1]){
+    part(trim,new THREE.CylinderGeometry(.41,.41,.14,16),pivot+dx,side*SEC.railX/1000,.41);
+    part(rubber,new THREE.CylinderGeometry(.27,.27,.16,16),pivot+dx,side*SEC.railX/1000,.41);
+  }
+  box(rubber,0,0,.54,length-10,2.1,.41,.08);
+  for(const x of [lo+1.24,hi-1.24]){
+    if ((front && x>hi-2)||(rear && x<lo+2)) continue;
+    for(const s of [-1,1]){
+      box(rubber,x,s*1.494,2.29,1.02,.055,2.28,.023);
+      box(TMAT.body,x,s*1.523,2.29,.96,.035,2.21);
+      box(glass,x,s*1.547,2.89,.54,.025,.74,.012);
+      box(trim,x+.32,s*1.55,2.12,.12,.025,.04);
+      box(TMAT.blue,x,s*1.546,1.425,.96,.018,.35);
+    }
+  }
+  for(const x of [lo+.85,hi-.85]){
+    if ((front && x>hi-2)||(rear && x<lo+2)) continue;
+    box(rubber,x,0,2.16,.055,3.012,1.9);
+  }
+  for(const x of (front||rear ? [(lo+hi)/2] : [-4.6,4.6])){
+    box(trim,x,0,4.06,3.25,1.52,.26,.12);
+    for(let j=-5;j<=5;j++) box(rubber,x+j*.18,0,4.194,.083,1.15,.014);
+  }
+  if(!rear) box(rubber,-h-GAP/2,0,2.21,GAP+.02,2.32,2.94,.12);
+  for(const pivot of [-h+3,h-3]){
+    box(rubber,pivot,0,.51,2.78,1.27,.38,.1);
+    for(const side of [-1,1]){
+      box(trim,pivot,side*.91,.475,2.52,.17,.18,.06);
+      for(const dx of [-1.04,1.04]){
+        part(rubber,new THREE.CylinderGeometry(.162,.162,.16,12),pivot+dx,side*.99,.41);
+        part(trim,new THREE.CylinderGeometry(.082,.082,.17,12),pivot+dx,side*1.02,.41);
+      }
+    }
+  }
+  for(const [material,items] of groups){
+    const positions=[], normals=[];
+    for(const [g,x,y,z] of items){
+      const pos=g.attributes.position, normal=g.attributes.normal;
+      for(let i=0;i<(g.index?g.index.count:pos.count);i++){
+        const j=g.index?g.index.getX(i):i;
+        positions.push(pos.getX(j)+x,pos.getY(j)+y,pos.getZ(j)+z);
+        normals.push(normal.getX(j),normal.getY(j),normal.getZ(j));
+      }
+      g.dispose();
+    }
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+    g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));
+    const mesh=new THREE.Mesh(g,material);
+    mesh.receiveShadow=true; car.add(mesh);
+  }
+}
+const fittings={
+  trim:new THREE.MeshStandardMaterial({color:0x8896a3,metalness:.34,roughness:.44,clippingPlanes:clip}),
+  rubber:new THREE.MeshStandardMaterial({color:0x222c35,roughness:.77,clippingPlanes:clip}),
+  glass:new THREE.MeshStandardMaterial({color:0x224057,roughness:.18,clippingPlanes:clip}),
+  lamp:new THREE.MeshBasicMaterial({color:0xfff7dc,side:THREE.DoubleSide,toneMapped:false,clippingPlanes:clip}),
+  tail:new THREE.MeshBasicMaterial({color:0xf82e21,side:THREE.DoubleSide,toneMapped:false,clippingPlanes:clip})
+};
+fittings.lamp.userData.noAtm = fittings.tail.userData.noAtm = true;
 const carObjs = CARS.map((Lc, i) => {
   const g = METRO ? metroGeoms(Lc, i === 0, i === CARS.length - 1) : carGeoms(Lc, i === 0, i === CARS.length - 1), o = new THREE.Group();
-  for (const k of ["body", "win", "blue", "dark"]) { const m = new THREE.Mesh(g[k], TMAT[k]); m.castShadow = k === "body"; m.receiveShadow = true; o.add(m); }
+  for (const k of (METRO ? ["body","win","blue","dark"] : ["body","win","blue","dark","headlight"])) { const m = new THREE.Mesh(g[k], k==="headlight" ? (i===0?fittings.lamp:fittings.tail) : TMAT[k]); m.castShadow = k === "body"; m.receiveShadow = true; o.add(m); }
+  if (!METRO) {
+    detailExpress(o,Lc,i);
+    if(i===0){
+      const beam=new THREE.SpotLight(0xfff5df,0,94,.31,.72,1.4);
+      beam.position.set(Lc/2+.1,0,1.48);
+      beam.target.position.set(Lc/2+37,0,-.5);
+      o.add(beam,beam.target); fittings.beam=beam;
+    }
+  }
   o.matrixAutoUpdate = false; train.add(o);
   return { o, Lc };
 });
@@ -1475,7 +1628,7 @@ function sunDir(day, minute) {
   const e = Math.sin(az) * Math.cos(el), n = Math.cos(az) * Math.cos(el);
   return { el: el / D2R, v: new THREE.Vector3(AC[0] * e + AC[1] * n, Math.sin(el), AX[0] * e + AX[1] * n).normalize() };
 }
-const C_DAY = srgb(0.91, 0.90, 0.87), C_DUSK = srgb(0.84, 0.74, 0.66), C_NIGHT = srgb(0.08, 0.10, 0.15);
+const C_DAY = srgb(0.86, 0.90, 0.93), C_DUSK = srgb(0.84, 0.74, 0.66), C_NIGHT = srgb(0.08, 0.10, 0.15);
 // 그림자 범위: 6.8 km 상자 전체를 한 장에 담으면 흐려지므로, 보는 곳 둘레만 (가까이 볼수록 좁고 선명하게)
 function fitShadow(force) {
   if (!S.sunV) return;
@@ -1499,6 +1652,7 @@ function applyLight() {
   ATM.light(m => sunDir(se.day, m), sd, day, dusk, bg, S.season, S.minute);
   if (WATER_U) WATER_U.set(S.season, day, dusk);
   document.body.classList.toggle("night", day < 0.35);
+  if(fittings.beam) fittings.beam.intensity=2600*(1-day);
   TMAT.win.emissiveIntensity = day < 0.5 ? 1.4 * (1 - day * 2) : 0;
   BU.uNight.value = 1 - smooth(0.15, 0.6, day);
   U.uTint.value.set(...se.tint); U.uSat.value = se.sat; U.uSnow.value = se.snow;
@@ -1556,12 +1710,21 @@ const VIEWS = [{ t: "전경", tg: [0, midY, 0], off: [1900 * ZK, 1750 * ZK, 1650
   }
 }
 VIEWS.sort((a, b) => (a.t === "전경" ? -1e9 : a.tg[2]) - (b.t === "전경" ? -1e9 : b.tg[2]));
+if(SITE==="6-1" && !METRO){
+  const start=TRK.k.indexOf("B");
+  if(start>=0 && start+48<NT){
+    const at=start+46, target=trackPt(at-8), f=trackPt(at).sub(target).setY(0).normalize();
+    target.y+=RAIL_TOP+1.7;
+    VIEWS.splice(1,0,{t:"열차 상세",inspect:at,tg:target.toArray(),off:[f.x*19-f.z*13,5.1,f.z*19+f.x*13]});
+  }
+}
 VIEWS.push({ t: "위에서", tg: [0, midY, 0], off: [-40, 2700, 0] });
 VIEWS.push({ t: "열차 따라가기", follow: true });
 let tween = null;
 function goView(vw) {
   if (SIM) simEnd();   // 시뮬 중 위치 버튼을 누르면 시뮬을 끝내고 그 자리로
   for (const b of $("views").children) b.classList.toggle("on", b.textContent === vw.t);
+  if (vw.inspect) { setPlan(true); S.trainS=vw.inspect; S.run=false; $("tr-run").classList.remove("on"); placeTrain(); }
   if (vw.follow) {
     S.follow = true; S.run = true; $("tr-run").classList.add("on");
     if (S.trainS > NT - 50 || S.trainS < 0) S.trainS = 60;
@@ -1572,7 +1735,7 @@ function goView(vw) {
     return;
   }
   S.follow = false;
-  const tg = new THREE.Vector3(...vw.tg), p1 = tg.clone().add(new THREE.Vector3(...vw.off));
+  const tg = new THREE.Vector3(...vw.tg), p1 = tg.clone().add(new THREE.Vector3(...vw.off).multiplyScalar(vw.inspect ? clamp(1.04 / camera.aspect,1,2.8) : 1));
   tween = { t0: performance.now(), d: 1100, p0: camera.position.clone(), q0: controls.target.clone(), p1, q1: tg };
 }
 for (const vw of VIEWS) { const b = document.createElement("button"); b.textContent = vw.t; b.onclick = () => goView(vw); $("views").appendChild(b); }
@@ -2260,6 +2423,7 @@ function loop(now) {
     else goView(VIEWS[VIEWS.length - 1]);   // 열차가 끝까지 가서 처음으로 돌아오면 카메라도 다시 붙음
   }
   if (!(SIM && SIM.cam === "cab")) controls.update();   // 운전실: 화면 회전 장치의 최대 각(88°)이 수평으로 보는 카메라를 약 3 m 위로 밀어 라이닝 천장에 붙였음
+  updateFittings();
   fitShadow(false);
   ATM.tick(dt);
   TREES.update(camera.position, S, false);
