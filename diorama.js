@@ -520,6 +520,16 @@ const castSurface = (() => {
         float rcGrain = dot(rcN,vec3(texture2D(rcNoise,rcP.yz).r,texture2D(rcNoise,rcP.xz).r,texture2D(rcNoise,rcP.xy).r));
         float rcWash = texture2D(rcNoise,vec2(rcPos.x+rcPos.z,rcPos.y*.12)*.034).r;
         diffuseColor.rgb *= vec3(.955,.97,.985) * (.99 + (rcGrain-.72)*.67 + (rcWash-.72)*.39);
+      `).replace("#include <normal_fragment_maps>",`#include <normal_fragment_maps>
+        vec2 rcCoord=vec2(rcPos.x+rcPos.z,rcPos.y)*.082;
+        float rcPore=texture2D(rcNoise,rcCoord).r;
+        vec3 rcDx=dFdx(-vViewPosition), rcDy=dFdy(-vViewPosition);
+        vec3 rcA=cross(rcDy,normal),rcB=cross(normal,rcDx);
+        float rcDet=dot(rcDx,rcA);
+        vec3 rcGrad=sign(rcDet)*(dFdx(rcPore)*rcA+dFdy(rcPore)*rcB);
+        normal=normalize(normal-.009*rcGrad/max(abs(rcDet),.000001));
+      `).replace("#include <roughnessmap_fragment>",`#include <roughnessmap_fragment>
+        roughnessFactor=clamp(roughnessFactor+(rcWash-.72)*.4,.45,1.);
       `);
     };
     return mat;
@@ -1560,6 +1570,17 @@ const understory = (() => {
   scene.add(bush);TREES.meshes.push(bush);
   return bush;
 })();
+// Sunlit crown tips and cooler interiors. Keep instance transforms and IDs.
+const crownMat=TREES.meshes[0]?.material;
+if(crownMat && SITE==="6-1"){
+  crownMat.onBeforeCompile=sh=>{
+    sh.vertexShader="varying float leafLight;\n"+sh.vertexShader.replace("#include <begin_vertex>",`#include <begin_vertex>
+      leafLight=clamp(.6*position.y+.55*length(position.xz),0.,1.);`);
+    sh.fragmentShader="varying float leafLight;\n"+sh.fragmentShader.replace("#include <color_fragment>",`#include <color_fragment>
+      diffuseColor.rgb*=mix(vec3(.57,.72,.85),vec3(1.3,1.16,.93),leafLight);
+    `);
+  };
+}
 const layoutTrees = () => TREES.update(camera.position, S, true);
 
 // ───────────────────────── 열차 (고속열차 형태 단순 모형, 로고·문구 없음). 차량 좌표 x 앞, y 왼쪽, z 위
@@ -1861,6 +1882,135 @@ const riverMirror = (() => {
     last.copy(camera.matrixWorld);aspect=camera.aspect;time=now;light=S.minute;season=S.season;prevPlan=S.plan;riverUniforms.treeOn.value=S.tree;
   };
 })();
+// Background only. The point cloud, terrain picking, section and volume calculations
+// all keep using the original survey. Terrarium, Mapzen / USGS SRTM & GMTED2010.
+const hinterland = new THREE.Group();
+hinterland.name="주변 산지 · 참고용";
+scene.add(hinterland);
+const reliefState = { text:"불러오는 중", enabled:true };
+function reliefStatus(s){
+  reliefState.text=s;
+  const label=document.getElementById("relief-status");
+  if(label) label.textContent=s;
+}
+async function loadSurroundings(){
+  if(SITE!=="6-1")return;
+  const n=2048,rad=Math.PI/180,lat=LAT*rad;
+  const cx=n*(LON+180)/360,cy=n*(1-Math.asinh(Math.tan(lat))/Math.PI)/2;
+  const tx=Math.floor(cx),ty=Math.floor(cy);
+  const img=new Image();img.crossOrigin="anonymous";img.referrerPolicy="no-referrer";
+  img.src="https://s3.amazonaws.com/elevation-tiles-prod/terrarium/11/"+tx+"/"+ty+".png";
+  await img.decode();
+  if(img.naturalWidth!==256||img.naturalHeight!==256)throw Error("DEM tile size");
+  const cv=document.createElement("canvas");cv.width=cv.height=256;
+  const ctx=cv.getContext("2d",{willReadFrequently:true});ctx.drawImage(img,0,0);
+  const rgba=ctx.getImageData(0,0,256,256).data;
+  const a=new Float32Array(65536);
+  for(let i=0;i<a.length;i++){
+    a[i]=rgba[4*i]*256+rgba[4*i+1]+rgba[4*i+2]/256-32768-meta.Y0;
+    if(a[i]<-170||a[i]>2300) throw Error("invalid DEM");
+  }
+  // EPSG:5187 central meridian 129°, local convergence and ellipsoid scale.
+  const gamma=(LON-129)*rad*Math.sin(lat),co=Math.cos(gamma),si=Math.sin(gamma);
+  const scale=256*n/(2*Math.PI*6378137*Math.cos(lat));
+  const elevation=(u,v)=>{
+    const e=AC[0]*u+AX[0]*v,b=AC[1]*u+AX[1]*v;
+    const x=clamp((cx-tx)*256-.5+(co*e+si*b)*scale,0,254.999);
+    const z=clamp((cy-ty)*256-.5-(-si*e+co*b)*scale*1.0045,0,254.999);
+    const j=Math.floor(x),i=Math.floor(z),dx=x-j,dz=z-i,k=i*256+j;
+    return (a[k]*(1-dx)+a[k+1]*dx)*(1-dz)+(a[k+256]*(1-dx)+a[k+257]*dx)*dz;
+  };
+  const pts=[],idx=[];
+  // Four stitched strips. Sample each survey boundary at 2–6 metre intervals.
+  const spaces=[0,5,13,25,42,65,95,132,180,240];
+  for(let x=310;x<5050;x+=110)spaces.push(x);
+  const strip=(side,sg)=>{
+    const len=side?hv:half, size=side?Math.ceil(nv/3):nu;
+    const stride=spaces.length,start=pts.length/3;
+    for(let k=0;k<size;k++){
+      const along=(2*k/(size-1)-1)*len;
+      const edge=hBil(side?sg*half:along,side?along:sg*hv);
+      for(let j=0;j<stride;j++){
+        const t=spaces[j],f=along/len;
+        const x=side?sg*(half+t):along+f*t;
+        const z=side?along+f*t*.29:sg*(hv+t*.29);
+        const blend=smooth(0,side?128:340,t);
+        const h=edge*(1-blend)+elevation(x,z)*blend;
+        pts.push(x,h-(j===0?.09:0),z);
+
+        if(j&&k){
+          const i=start+k*stride+j;
+          if((side&&sg>0)||(!side&&sg<0))idx.push(i-stride-1,i-1,i,i-stride-1,i,i-stride);
+          else idx.push(i-stride-1,i,i-1,i-stride-1,i-stride,i);
+        }
+      }
+    }
+  };
+  for(const s of [-1,1]){strip(true,s);strip(false,s);}
+  const g=new THREE.BufferGeometry();
+  g.setAttribute("position",new THREE.Float32BufferAttribute(pts,3));
+  g.setIndex(idx);g.computeVertexNormals();
+  const mat=new THREE.MeshLambertMaterial({side:THREE.DoubleSide});
+  mat.onBeforeCompile=sh=>{
+    sh.uniforms.ridgeGrain=landscapeSky.grain;
+    sh.vertexShader="varying vec3 ridgeP;\n"+sh.vertexShader.replace("#include <begin_vertex>","#include <begin_vertex>\nridgeP=position;");
+    sh.fragmentShader="varying vec3 ridgeP;uniform sampler2D ridgeGrain;\n"+sh.fragmentShader.replace("#include <color_fragment>",`#include <color_fragment>
+      float q=texture2D(ridgeGrain,ridgeP.xz*.000036).r;
+      float fine=texture2D(ridgeGrain,ridgeP.xz*.00045).r;
+      diffuseColor.rgb*=.62+.53*q+.39*fine;
+      diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.31,.33,.23)*(.5+fine),.35*(1.-smoothstep(0.,60.,ridgeP.y)));`)
+      .replace("#include <opaque_fragment>",`
+      float haze=1.-exp(-length(cameraPosition-ridgeP)*.00043);
+      outgoingLight=mix(outgoingLight,vec3(.32,.47,.62)*ridgeDay,haze);
+      #include <opaque_fragment>`);
+    sh.uniforms.ridgeDay=ridgeDay;
+    sh.fragmentShader="uniform float ridgeDay;\n"+sh.fragmentShader;
+  };
+  const slopes=new THREE.Mesh(g,mat);slopes.receiveShadow=true;
+  hinterland.add(slopes);
+  // Approximate forest outside the survey only, based on slope/elevation. No impact on BIM or picking.
+  const canopy=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1,0),
+      new THREE.MeshLambertMaterial({flatShading:true}),19000);
+  const mx=new THREE.Matrix4(),tint=new THREE.Color();
+  let seed=617, count=0;
+  const random=()=> (seed=seed*16807%2147483647)/2147483647;
+  for(let i=0;i<72000&&count<19000;i++){
+    const x=(random()>.5?1:-1)*(half+150+random()**1.75*1510);
+    const z=(random()-.5)*2*hv;
+    const h=elevation(x,z);
+    if(h<53||h<90&&Math.abs(elevation(x+35,z)-h)<5)continue;
+    const size=5.3+random()*5;
+    mx.makeRotationY(random()*6.28).scale(new THREE.Vector3(size,size*.94,size));
+    mx.setPosition(x,h-1.2,z);
+    canopy.setMatrixAt(count,mx);canopy.setColorAt(count++,tint.setScalar(.49+random()*.56));
+  }
+  canopy.count=count;canopy.name="배경 수림 연출";
+  hinterland.add(canopy);
+  reliefStatus("연결됨 · 약 62 m 격자");
+}
+const ridgeDay={value:1};
+function updateRelief(){
+  if(!hinterland.children.length)return;
+  const dist=camera.position.distanceTo(controls.target);
+  hinterland.visible=reliefState.enabled&&terrain.visible&&S.plan&&!S.under&&!CUT?.on&&dist<2100;
+  hinterland.children[1].visible=S.tree;
+  hinterland.children[1].material.color.setHex([0x728845,0x36582a,0x965327,0x697769][S.season]);
+  hinterland.children[0].material.color.setHex([0x68824b,0x365d38,0x836339,0xa4acb0][S.season]);
+}
+// Linear HDR sky irradiance for standard materials. No external HDRI requests.
+const lightProbe=(()=>{
+  if(SITE!=="6-1"||!renderer.extensions.has("EXT_color_buffer_float"))return null;
+  const w=128,h=64, data=new Uint16Array(w*h*4);
+  for(let j=0;j<h;j++)for(let i=0;i<w;i++){
+    const v=Math.sin(((j+.5)/h-.5)*Math.PI);
+    const value=v<0?[.135,.126,.091]:[.98-.65*v,1.16-.57*v,1.36-.32*v];
+    const glint=3.7*Math.exp(-((i-42)**2+(j-41)**2)*.1);
+    data.set([...value.map(x=>THREE.DataUtils.toHalfFloat(x+glint)),15360],(j*w+i)*4);
+  }
+  const tex=new THREE.DataTexture(data,w,h,THREE.RGBAFormat,THREE.HalfFloatType);
+  tex.mapping=THREE.EquirectangularReflectionMapping;tex.needsUpdate=true;
+  scene.environment=tex;return tex;
+})();
 const C_DAY = srgb(0.86, 0.90, 0.93), C_DUSK = srgb(0.84, 0.74, 0.66), C_NIGHT = srgb(0.08, 0.10, 0.15);
 // 그림자 범위: 6.8 km 상자 전체를 한 장에 담으면 흐려지므로, 보는 곳 둘레만 (가까이 볼수록 좁고 선명하게)
 function fitShadow(force) {
@@ -1882,6 +2032,12 @@ function applyLight() {
   moon.intensity = 0.55 * (1 - day);
   const bg = C_NIGHT.clone().lerp(C_DAY, day).lerp(C_DUSK, dusk * 0.6);
   scene.background = bg;
+  ridgeDay.value=.055+.94*day;
+  if(lightProbe){
+    scene.environmentIntensity=.025+.21*day;
+    scene.environmentRotation.y=Math.atan2(sd.v.z,sd.v.x)-1.05;
+    hemi.intensity*=.84;
+  }
   landscapeSky.sunward.value.copy(sd.v);
   landscapeSky.daylight.value=day;
   landscapeSky.twilight.value=dusk;
@@ -1963,6 +2119,7 @@ if(SITE==="6-1" && !METRO){
 if(SITE==="6-1" && NT>4800) {
   const river=trackPt(4790);
   VIEWS.splice(1,0,{t:"하천 경관",landscape:true,tg:[river.x,river.y-6,river.z],off:[-86,11,-92]});
+  VIEWS.splice(2,0,{t:"산지 조망",landscape:true,tg:[river.x,river.y+24,river.z],off:[-163,113,-367]});
   VIEWS.splice(2,0,{t:"숲길",landscape:true,tg:[-26,51,-1310],off:[-29,8,-91]});
 }
 VIEWS.push({ t: "위에서", tg: [0, midY, 0], off: [-40, 2700, 0] });
@@ -2372,6 +2529,7 @@ const LAYER = (() => {
   for (const [k, ms] of byName) { const sub = KIND_TXT[ms[0].userData.kind] || ms[0].userData.kind || ""; add("s:" + k, k, ms, k.includes(sub) || k.includes(ms[0].userData.kind) ? "" : sub); }
   add("track", "선로·열차", [trackGrp, train], "");
   add("terrain", "지형", [terrain], "");
+  if(SITE==="6-1")add("ridge","주변 산지",[hinterland],"참고용");
   if (CUTFILL) { add("cutfill", "토공 깎기·쌓기", [CUTFILL.mesh], ""); if (!meta.cutfill) on.cutfill = false; }
   add("water", "물", [water], "");
   add("bldg", "건물", [bldgMesh, vwMesh], "");
@@ -2406,6 +2564,7 @@ function infoHtml() {
   return `<h2>${meta.title} ${staTxt(meta.sta0)} ~ ${staTxt(meta.sta1)}</h2>
   <p>선로를 따라 길이 ${fmt(L, 0)} m, 폭 ${fmt(half * 2, 0)} m를 잘라 만든 모형입니다. ${meta.double ? `선로는 복선이며 ${VEHS}는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 진행 방향 왼쪽 선로를 달립니다.` : `선로는 단선이며 열차는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 달립니다.`}${meta.ground && meta.ground.cover ? ` 전 구간 땅속이며 선로 위 흙 두께는 ${fmt(meta.ground.cover[0], 0)} ~ ${fmt(meta.ground.cover[1], 0)} m입니다(SRTM 지형 기준).` : ""}</p>
   <table>${z}</table>
+  ${SITE==="6-1"?'<h3>주변 산지 · 참고용</h3><p id="relief-status">표고 자료 요청 중</p><p>Mapzen Terrain Tiles · USGS SRTM/GMTED2010. 산지 색상과 배경 수목은 시각화용이며 경계는 보간했습니다. 측점·단면 산출에서 제외합니다.</p>':''}
   <h3>자료</h3>
   <table>${meta.planSame ? `
     <tr><td>지형</td><td>${meta.src.ground}. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m</td></tr>
@@ -2682,6 +2841,7 @@ function loop(now) {
   ATM.tick(dt);
   TREES.update(camera.position, S, false);
   drawLabels(); drawScale();
+  updateRelief();
   if(riverMirror) riverMirror(now);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
@@ -2695,5 +2855,6 @@ camera.position.set(1900 * ZK, midY + 1750 * ZK, 1650 * ZK); controls.target.set
 goView(SITE==="6-1" ? VIEWS[1] : VIEWS[0]);
 $("load").remove();
 requestAnimationFrame(loop);
+loadSurroundings().catch(()=>reliefStatus("외부 표고 자료 연결 실패 · 현장만 표시"));
 const look = (tg, pos) => { S.follow = false; tween = { t0: performance.now(), d: 600, p0: camera.position.clone(), q0: controls.target.clone(), p1: new THREE.Vector3(...pos), q1: new THREE.Vector3(...tg) }; };
 window.DIORAMA = { AU, simStart, simEnd, get SIM() { return SIM; }, renderer, TREES, S, scene, camera, controls, meta, goView, VIEWS, setPlan, setUnder, setSeason, applyLight, look, CARS3D, hBil, ATM };
