@@ -1077,8 +1077,82 @@ function demoTraffic(){
   }
   return out;
 }
-const ROADS = nambuRoads ? roadProfiles() : meta.roads ? await fetch(BASE + "roads.json" + VQ).then(r => r.json()).catch(() => []) : [];
+// Smooth the rendered alignment, leaving survey, cut/fill and BIM arrays untouched.
+function fairRoads(routes){
+  const trunk=routes.slice(0,2);
+  for(const r of routes){
+    if(r.k>4) continue;
+    const p=r.p,n=p.length/4;
+    // Local linear regression preserves a constant grade, including at the ends.
+    const regress=(values,sigma)=>{
+      const out=[];
+      for(let i=0;i<n;i++){
+        let sw=0,sx=0,sy=0,sxx=0,sxy=0;
+        const radius=Math.ceil(3*sigma);
+        for(let j=Math.max(0,i-radius);j<=Math.min(n-1,i+radius);j++){
+          const dx=j-i,w=Math.exp(-.5*(dx/sigma)**2);
+          sw+=w;sx+=dx*w;sy+=values[j]*w;sxx+=dx*dx*w;sxy+=dx*values[j]*w;
+        }
+        out.push((sy*sxx-sx*sxy)/Math.max(1e-9,sw*sxx-sx*sx));
+      }
+      return out;
+    };
+    for(const axis of [0,1]){
+      const path=regress(Array.from({length:n},(_,i)=>p[4*i+axis]),r.k===1?6:3.5);
+      for(let i=1;i<n-1;i++)p[i*4+axis]=THREE.MathUtils.lerp(p[i*4+axis],path[i],smooth(0,10,Math.min(i,n-1-i)));
+    }
+    const levels=regress(Array.from({length:n},(_,i)=>hBil(p[4*i],p[4*i+1])),r.k===1?15:9);
+    for(let i=0;i<n;i++)p[i*4+2]=levels[i];
+    if(r.k===3){
+      const main=trunk[r===routes[2]?0:1].p;
+      for(let i=0;i<n;i++){
+        const k=i*4;
+        if(p[k+3]>70)continue;
+        let best=Infinity,grade=p[k+2];
+        for(let j=4;j<main.length;j+=4){
+          const dx=main[j]-main[j-4],dz=main[j+1]-main[j-3];
+          const x=p[k]-main[j-4],z=p[k+1]-main[j-3],t=clamp((x*dx+z*dz)/(dx*dx+dz*dz),0,1);
+          const d=Math.hypot(x-t*dx,z-t*dz);
+          if(d<best){best=d;grade=main[j-2]+t*(main[j+2]-main[j-2]);}
+        }
+        p[k+2]=THREE.MathUtils.lerp(grade+.035,p[k+2],smooth(10,70,p[k+3]));
+      }
+    }
+  }
+  return routes;
+}
+const roadSurfaceOn={value:0};
+function prepareRoadBed(routes){
+  // GPU display correction only. Road-hidden and section modes restore the original ground.
+  const delta=new Float32Array(nu*nv);
+  for(const {p,w,k} of routes){
+    if(k>4)continue;
+    for(let a=4;a<p.length;a+=4){
+      const x=p[a-4],z=p[a-3],dx=p[a]-x,dz=p[a+1]-z,reach=w/2+5;
+      const row=Math.round((z+hv)/step),col=Math.round((x+half)/step),b=Math.ceil((reach+2)/step);
+      for(let i=Math.max(0,row-b);i<=Math.min(nv-1,row+b);i++)
+        for(let j=Math.max(0,col-b);j<=Math.min(nu-1,col+b);j++){
+          const u=j*step-half-x,v=i*step-hv-z;
+          const t=clamp((u*dx+v*dz)/(dx*dx+dz*dz),0,1);
+          const d=Math.hypot(u-dx*t,v-dz*t);
+          if(d>reach)continue;
+          const grade=p[a-2]+t*(p[a+2]-p[a-2]),index=i*nu+j;
+          const diff=grade+.095-hPlan[index];
+          if(diff<0)delta[index]=Math.min(delta[index],diff*(1-smooth(w/2+2.6,reach,d)));
+        }
+    }
+  }
+  tGeo.setAttribute("roadCut",new THREE.BufferAttribute(delta,1));
+  const base=tMat.onBeforeCompile;
+  tMat.onBeforeCompile=function(sh,renderer){
+    base.call(this,sh,renderer);
+    sh.uniforms.roadActive=roadSurfaceOn;
+    sh.vertexShader="attribute float roadCut; uniform float roadActive;\n"+sh.vertexShader.replace("#include <begin_vertex>","#include <begin_vertex>\ntransformed.y+=roadActive*roadCut;");
+  };
+}
+const ROADS = nambuRoads ? fairRoads(roadProfiles()) : meta.roads ? await fetch(BASE + "roads.json" + VQ).then(r => r.json()).catch(() => []) : [];
 
+if(nambuRoads)prepareRoadBed(ROADS);
 const roadMesh = (() => {
   if (!ROADS.length) return null;
   const P = [], R = [], Q = [], I = [], fr = [];
@@ -1096,7 +1170,7 @@ const roadMesh = (() => {
         const nx = -tz, nz = tx, bridge = yc > hBil(u, v) + 1.5;
         for (const [l, o] of [[la, oa], [lb, ob]]) {
           const x = u + nx * l, z = v + nz * l;
-          const y = bridge ? yc : Math.max(hBil(x, z), yc - 0.5);
+          const y = nambuRoads && r.k<=4 ? (part===2 && o<0 ? Math.min(hBil(x,z),yc) : yc) : bridge ? yc : Math.max(hBil(x, z), yc - 0.5);
           P.push(x, y + o, z); R.push(-l, s, jd, part); Q.push(r.w, r.ln, r.ow, r.k);
         }
         const v0 = P.length / 3 - 2;
@@ -1105,7 +1179,7 @@ const roadMesh = (() => {
     };
     const hw = r.w / 2;
     if(nambuRoads){
-      const divs=Math.ceil(r.w);
+      const divs=r.k<=4?1:Math.ceil(r.w);
       for(let j=0;j<divs;j++) strip(-hw+r.w*j/divs,-hw+r.w*(j+1)/divs,off0,off0,0);
       strip(-hw-.24,-hw,-.09,off0,2);strip(hw,hw+.24,off0,-.09,2);
     }else strip(-hw, hw, off0, off0, 0);
@@ -1265,7 +1339,7 @@ if(nambuRoads && roadMesh){
       for(let i=0;i<p.length-4;i+=4){
         const a=Math.atan2(p[i+5]-p[i+1],p[i+4]-p[i]),x=p[i]-Math.sin(a)*side*4.26,z=p[i+1]+Math.cos(a)*side*4.26;
         if(side===1 && (ri===0?x>52&&x<157:x< -28&&x> -175)){prev=null;continue;}
-        const y=Math.max(hBil(x,z),p[i+2]-.5)+.33;
+        const y=p[i+2]+.33;
         const v=new THREE.Vector3(x,y+.65,z);
         if(prev){
           beam(rails,prev,v,.115,.24);
@@ -1426,7 +1500,7 @@ const CARS3D = await (async () => {
   };
   const place = (R, s, lat) => {   // 차로 위 한 점 (그린 도로 띠와 같은 높이 규칙)
     const q = at(R, s), nx = -q.tz, nz = q.tx, x = q.u + nx * lat, z = q.v + nz * lat;
-    const y = (q.br ? q.yc : Math.max(hBil(x, z), q.yc - 0.5)) + R.off;
+    const y = (nambuRoads || q.br ? q.yc : Math.max(hBil(x, z), q.yc - 0.5)) + R.off;
     return { x, y, z, tx: q.tx, tz: q.tz };
   };
   // 차로 중심 (그린 차선과 같은 규칙: 차로 폭 = (도로 폭 − 가장자리) / 차로 수, 큰길 중앙분리대 1.4 m)
@@ -2692,7 +2766,7 @@ function infoHtml() {
     <tr><td>해</td><td>위도 ${fmt(LAT, 3)}°, 경도 ${fmt(LON, 3)}°, 계절 대표일(3/20·6/21·9/23·12/22), 한국 표준시</td></tr>
   </table>` : `
     <tr><td>지형</td><td>${meta.tool ? `${meta.src.ground}. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m` : `${meta.src.ground}, σ 2.4 m로 잔물결을 고름. 점군이 없는 칸 ${meta.ground.filledPct}%는 둘레 높이를 부드럽게 평균해 채움. 그 가운데 드론 촬영 범위 밖 ${meta.ground.nodataPct ?? 0}%(주로 시점부 양옆)는 흐린 색으로 칠했고 나무가 없음. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m`}</td></tr>
-    <tr><td>도로</td><td>${meta.src.roads || "없음"}. 국도·지방도는 아스팔트색과 차선, 마을길은 콘크리트색, 농로는 흙색으로 칠함. ${nambuRoads?"차로 수와 폭은 추정값입니다. 방호울타리 위치와 차량 16대는 시각화용이며 실제 교통량이나 시설물 조사 결과가 아닙니다. © OpenStreetMap contributors · ODbL 1.0":""}</td></tr>
+    <tr><td>도로</td><td>${meta.src.roads || "없음"}. 국도·지방도는 아스팔트색과 차선, 마을길은 콘크리트색, 농로는 흙색으로 칠함. ${nambuRoads?"차로 수와 폭은 추정값입니다. 주요 도로의 종단은 화면 표시용으로 평활화했습니다. 방호울타리 위치와 차량 16대는 시각화용이며 실제 교통량이나 시설물 조사 결과가 아닙니다. © OpenStreetMap contributors · ODbL 1.0":""}</td></tr>
     <tr><td>계획 지형</td><td>${meta.src.plan}. 현재 지형과 ${meta.tool ? "0.5" : "1"} m 넘게 다른 곳만 깎기·쌓기로 봄. 터널 구간 위 산은 현재 지형 그대로</td></tr>
     <tr><td>영상</td><td>${meta.src.ortho}. 계절 색은 영상에 색을 입힌 것</td></tr>
     ${meta.landuse ? `<tr><td>논·밭·하우스</td><td>논 ${fmt(meta.landuse.paddy, 0)}필지 · 밭 ${fmt(meta.landuse.field, 0)}필지 (계절마다 색 바꿈), 논두렁 ${fmt(meta.landuse.leveeKm, 1)} km, 담장 ${fmt(meta.landuse.wallKm, 1)} km, 비닐하우스 ${fmt(meta.landuse.gh, 0)}동 (${fmt(meta.landuse.ghM2, 0)} m²). ${meta.landuse.src}. 어두운 색 하우스 일부는 못 찾음</td></tr>` : ""}
@@ -2917,7 +2991,10 @@ function loop(now) {
     if (S.trainS > NT + TRAIN_LEN + 40) S.trainS = -40;
   }
   if (train.visible) placeTrain();
-  if(nambuRoads && CARS3D) CARS3D.grp.visible=roadMesh.visible&&S.car!==false&&!S.orig;
+  if(nambuRoads){
+    roadSurfaceOn.value=roadMesh.visible&&S.plan&&!S.under&&!CUT?.on?1:0;
+    if(CARS3D) CARS3D.grp.visible=roadMesh.visible&&S.car!==false&&!S.orig;
+  }
   if (CARS3D) CARS3D.tick(dt * (SIM ? S.spd : 1));
   if(nambuRoads&&CARS3D){
     beamPower.value=CARS3D.grp.visible?BU.uNight.value:0;
