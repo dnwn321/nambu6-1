@@ -2070,7 +2070,7 @@ const riverMirror = (() => {
 const hinterland = new THREE.Group();
 hinterland.name="주변 산지 · 참고용";
 scene.add(hinterland);
-const reliefState = { text:"불러오는 중", enabled:true };
+const reliefState = { text:"기본 꺼짐", loading:false };
 function reliefStatus(s){
   reliefState.text=s;
   const label=document.getElementById("relief-status");
@@ -2174,8 +2174,7 @@ async function loadSurroundings(){
 const ridgeDay={value:1};
 function updateRelief(){
   if(!hinterland.children.length)return;
-  const dist=camera.position.distanceTo(controls.target);
-  hinterland.visible=reliefState.enabled&&terrain.visible&&S.plan&&!S.under&&!CUT?.on&&dist<2100;
+  hinterland.visible=terrain.visible&&S.plan&&!S.under&&!CUT?.on;
   hinterland.children[1].visible=S.tree;
   hinterland.children[1].material.color.setHex([0x728845,0x36582a,0x965327,0x697769][S.season]);
   hinterland.children[0].material.color.setHex([0x68824b,0x365d38,0x836339,0xa4acb0][S.season]);
@@ -2713,7 +2712,7 @@ const LAYER = (() => {
   for (const [k, ms] of byName) { const sub = KIND_TXT[ms[0].userData.kind] || ms[0].userData.kind || ""; add("s:" + k, k, ms, k.includes(sub) || k.includes(ms[0].userData.kind) ? "" : sub); }
   add("track", "선로·열차", [trackGrp, train], "");
   add("terrain", "지형", [terrain], "");
-  if(SITE==="6-1")add("ridge","주변 산지",[hinterland],"참고용");
+  if(SITE==="6-1"){add("ridge","주변 산지",[hinterland],"참고용");on.ridge=false;}
   if (CUTFILL) { add("cutfill", "토공 깎기·쌓기", [CUTFILL.mesh], ""); if (!meta.cutfill) on.cutfill = false; }
   add("water", "물", [water], "");
   add("bldg", "건물", [bldgMesh, vwMesh], "");
@@ -2733,7 +2732,13 @@ const LAYER = (() => {
     rows.map(r => `<label><input type="checkbox" data-k="${r.key}"${on[r.key] !== false ? " checked" : ""}>${r.label}${r.sub ? `<small>${r.sub}</small>` : ""}</label>`).join("");
   document.body.appendChild(box);
   const place = () => { const t = $("tog").getBoundingClientRect(); box.style.top = Math.round(t.bottom + 8) + "px"; };
-  const set = (k, v) => { on[k] = v; const cb = box.querySelector(`input[data-k="${CSS.escape(k)}"]`); if (cb) cb.checked = v; };
+  const set = (k, v) => { on[k] = v;
+    if(k==="ridge" && v && !hinterland.children.length && !reliefState.loading){
+      reliefState.loading=true;
+      reliefStatus("주변 표고 자료 요청 중");
+      loadSurroundings().catch(()=>{set("ridge",false);reliefStatus("외부 표고 자료 연결 실패 · 다시 켜면 재시도합니다");}).finally(()=>{reliefState.loading=false;});
+    }
+    const cb = box.querySelector(`input[data-k="${CSS.escape(k)}"]`); if (cb) cb.checked = v; };
   box.addEventListener("change", e => { const k = e.target.dataset.k; if (k) set(k, e.target.checked); });
   box.querySelectorAll("[data-a]").forEach(b => b.onclick = () => { for (const r of rows) set(r.key, b.dataset.a === "1"); });
   btn.onclick = () => { box.hidden = !box.hidden; btn.classList.toggle("on", !box.hidden); if (!box.hidden) place(); };
@@ -2748,7 +2753,7 @@ function infoHtml() {
   return `<h2>${meta.title} ${staTxt(meta.sta0)} ~ ${staTxt(meta.sta1)}</h2>
   <p>선로를 따라 길이 ${fmt(L, 0)} m, 폭 ${fmt(half * 2, 0)} m를 잘라 만든 모형입니다. ${meta.double ? `선로는 복선이며 ${VEHS}는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 진행 방향 왼쪽 선로를 달립니다.` : `선로는 단선이며 열차는 시점(${staTxt(meta.sta0)})에서 종점 쪽으로 달립니다.`}${meta.ground && meta.ground.cover ? ` 전 구간 땅속이며 선로 위 흙 두께는 ${fmt(meta.ground.cover[0], 0)} ~ ${fmt(meta.ground.cover[1], 0)} m입니다(SRTM 지형 기준).` : ""}</p>
   <table>${z}</table>
-  ${SITE==="6-1"?'<h3>주변 산지 · 참고용</h3><p id="relief-status">표고 자료 요청 중</p><p>Mapzen Terrain Tiles · USGS SRTM/GMTED2010. 산지 색상과 배경 수목은 시각화용이며 경계는 보간했습니다. 측점·단면 산출에서 제외합니다.</p>':''}
+  ${SITE==="6-1"?'<h3>주변 산지 · 참고용</h3><p id="relief-status">레이어에서 주변 산지를 켜면 표시합니다</p><p>Mapzen Terrain Tiles · USGS SRTM/GMTED2010. 산지 색상과 배경 수목은 시각화용이며 경계는 보간했습니다. 측점·단면 산출에서 제외합니다.</p>':''}
   <h3>자료</h3>
   <table>${meta.planSame ? `
     <tr><td>지형</td><td>${meta.src.ground}. EL ${fmt(meta.ground.min, 0)} ~ ${fmt(meta.ground.max, 0)} m</td></tr>
@@ -3050,6 +3055,6 @@ camera.position.set(1900 * ZK, midY + 1750 * ZK, 1650 * ZK); controls.target.set
 goView(SITE==="6-1" ? VIEWS[1] : VIEWS[0]);
 $("load").remove();
 requestAnimationFrame(loop);
-loadSurroundings().catch(()=>reliefStatus("외부 표고 자료 연결 실패 · 현장만 표시"));
+
 const look = (tg, pos) => { S.follow = false; tween = { t0: performance.now(), d: 600, p0: camera.position.clone(), q0: controls.target.clone(), p1: new THREE.Vector3(...pos), q1: new THREE.Vector3(...tg) }; };
 window.DIORAMA = { AU, simStart, simEnd, get SIM() { return SIM; }, renderer, TREES, S, scene, camera, controls, meta, goView, VIEWS, setPlan, setUnder, setSeason, applyLight, look, CARS3D, hBil, ATM };
