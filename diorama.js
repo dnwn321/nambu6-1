@@ -2290,21 +2290,6 @@ const VIEWS = [{ t: "전경", tg: [0, midY, 0], off: [1900 * ZK, 1750 * ZK, 1650
   }
 }
 VIEWS.sort((a, b) => (a.t === "전경" ? -1e9 : a.tg[2]) - (b.t === "전경" ? -1e9 : b.tg[2]));
-if(SITE==="6-1" && !METRO){
-  const start=TRK.k.indexOf("B");
-  if(start>=0 && start+48<NT){
-    const at=start+46, target=trackPt(at-8), f=trackPt(at).sub(target).setY(0).normalize();
-    target.y+=RAIL_TOP+1.7;
-    VIEWS.splice(1,0,{t:"열차 상세",inspect:at,tg:target.toArray(),off:[f.x*19-f.z*13,5.1,f.z*19+f.x*13]});
-  }
-}
-if(SITE==="6-1" && NT>4800) {
-  const river=trackPt(4790);
-  if(nambuRoads) VIEWS.splice(1,0,{t:"도로 상세",landscape:true,tg:[-46,hBil(-46,1226)+1,1226],off:[-49,8,-16]});
-  VIEWS.splice(1,0,{t:"하천 경관",landscape:true,tg:[river.x,river.y-6,river.z],off:[-86,11,-92]});
-  VIEWS.splice(3,0,{t:"산지 조망",landscape:true,tg:[river.x,river.y+24,river.z],off:[-163,113,-367]});
-  VIEWS.splice(3,0,{t:"숲길",landscape:true,tg:[-26,51,-1310],off:[-29,8,-91]});
-}
 VIEWS.push({ t: "위에서", tg: [0, midY, 0], off: [-40, 2700, 0] });
 VIEWS.push({ t: "열차 따라가기", follow: true });
 let tween = null;
@@ -3052,7 +3037,7 @@ setSeason(SITE==="6-1"?1:Number.isInteger(meta.season) ? meta.season : S.season)
 setPlan(true);
 if (meta.underDefault) setUnder(true);
 camera.position.set(1900 * ZK, midY + 1750 * ZK, 1650 * ZK); controls.target.set(0, midY, 0);
-goView(SITE==="6-1" ? VIEWS[1] : VIEWS[0]);
+goView(VIEWS[0]);
 $("load").remove();
 requestAnimationFrame(loop);
 
