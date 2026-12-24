@@ -70,6 +70,13 @@ if (meta.drone && meta.drone.date) {
   d.textContent = `드론 영상 ${y}.${m}.${dd} 촬영`; d.title = meta.drone.name || "";
   $("ttl").appendChild(d);
 }
+// 총 열람 횟수 줄 (깃허브 게시본에서만). 숫자는 아래 '열람 횟수'에서 채움. 자리를 먼저 잡아 두어 나중에 버튼 줄이 밀리지 않게 함
+const VISIT_LIVE = /\.github\.io$/.test(location.hostname);
+if (VISIT_LIVE) {
+  const d = document.createElement("div"); d.id = "ttl-visit"; d.className = "num"; d.textContent = "총 열람 …";
+  d.title = "화면을 열 때마다 1회. 2026-12-24 전에는 같은 브라우저를 하루 1번만 셈";
+  $("ttl").appendChild(d);
+}
 // 제목 칸이 길어지면 왼쪽 버튼 줄(#tog)·단면 패널(#cut)을 그만큼 내림
 const fitTog = () => {
   const tog = $("tog"), tm = $("time"); tog.style.top = ""; tm.style.top = "";
@@ -2785,19 +2792,20 @@ function infoHtml() {
 }
 $("info").innerHTML = infoHtml();
 
-// 방문자 수: 깃허브 게시본(*.github.io)에서 연 것만 셈. 같은 브라우저는 하루 1번 (2026-12-18부터)
+// 열람 횟수: 깃허브 게시본(*.github.io)을 열 때마다 1회 (새로고침 포함). 2026-12-18~12-23은 같은 브라우저를 하루 1번만 세었고 그 숫자에 이어서 셈
 //   abacus.jasoncameron.dev (가입 없는 무료 숫자 세기, 오픈소스). 보내는 것은 현장 이름뿐이며 서비스 쪽에 접속 IP는 남음
 //   숫자 보기: https://abacus.jasoncameron.dev/get/dnwn321-diorama/v-<현장id>  (6개월 넘게 아무도 안 열면 숫자가 지워짐)
+//   점검할 때 세지 않으려면 그 브라우저의 localStorage에 dio-visit-off = 1
 (() => {
   const API = "https://abacus.jasoncameron.dev", NS = "dnwn321-diorama", KEY = "v-" + SITE.replace(/[^A-Za-z0-9_.-]/g, "_");
-  const live = /\.github\.io$/.test(location.hostname), today = new Date().toLocaleDateString("sv"), lk = "dio-visit-" + SITE;
-  if (!live) return;   // 이 PC·배포판에서 연 것은 세지도 묻지도 않음
-  let hit = true; try { hit = localStorage.getItem(lk) !== today; } catch (e) { }
-  fetch(`${API}/${hit ? "hit" : "get"}/${NS}/${KEY}`).then(r => r.json()).then(j => {
-    if (typeof j.value !== "number") return;
-    if (hit) try { localStorage.setItem(lk, today); } catch (e) { }
-    const el = $("visit-n"); if (el) el.textContent = `방문 ${fmt(j.value, 0)}회 (2026-12-18부터, 같은 브라우저는 하루 1번만 셈)`;
-  }).catch(() => { });
+  if (!VISIT_LIVE) return;   // 이 PC·배포판에서 연 것은 세지도 묻지도 않음
+  let off = false; try { off = localStorage.getItem("dio-visit-off") === "1"; } catch (e) { }
+  fetch(`${API}/${off ? "get" : "hit"}/${NS}/${KEY}`, { cache: "no-store" }).then(r => r.json()).then(j => {
+    if (j.error === "Key not found") j.value = 0;   // 아직 아무도 안 연 현장
+    if (typeof j.value !== "number") throw new Error("열람 수 없음");
+    $("ttl-visit").textContent = `총 열람 ${fmt(j.value, 0)}회`;
+    const el = $("visit-n"); if (el) el.textContent = `총 열람 ${fmt(j.value, 0)}회 (열 때마다 1회, 2026-12-18~12-23은 같은 브라우저를 하루 1번만 셈)`;
+  }).catch(() => { $("ttl-visit").textContent = "총 열람 확인 안 됨"; });
 })();
 $("b-info").onclick = () => { const o = $("info").style.display === "block"; $("info").style.display = o ? "none" : "block"; $("b-info").classList.toggle("on", !o); };
 
